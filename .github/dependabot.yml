@@ -7,6 +7,16 @@ updates:
   - package-ecosystem: npm
     directories:
       - "/"
+    target-branch: develop
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      npm-minor-and-patch:
+        update-types: [minor, patch]
+  # TypeDoc 0.28 runs on TypeScript 5 or 6. A major bump here breaks the Pages build.
+  - package-ecosystem: npm
+    directories:
       - "/tools/apidocs"
     target-branch: develop
     schedule:
@@ -15,6 +25,9 @@ updates:
     groups:
       npm-minor-and-patch:
         update-types: [minor, patch]
+    ignore:
+      - dependency-name: typescript
+        update-types: ["version-update:semver-major"]
   - package-ecosystem: github-actions
     directory: "/"
     target-branch: develop
