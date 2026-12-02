@@ -56,7 +56,7 @@ The secret is `ADMIN_API_CLIENT_SECRET` or `STS_ADMIN_API_CLIENT_SECRET`. Every 
 The page has two tabs:
 
 - **Identity:** sign-in, the protections in effect, the session, the token cache, and the tokens.
-- **CAEP events:** the stream, the event-type picker, and the active account's event log.
+- **CAEP events:** the stream, the event-type picker, **Request verification event**, and the active account's event log.
 
 It reacts to events about the signed-in person: `session-revoked` signs them out, `token-claims-change` refreshes their tokens, an assurance drop asks for step-up.
 
