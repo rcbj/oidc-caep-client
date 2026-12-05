@@ -1,5 +1,18 @@
 # syntax=docker/dockerfile:1
 # 24.22.1: the 21 October 2026 security release, which fixes HTTP2Shell / Node2Shell (CVE-2026-111497).
+# `docker build --target test .` runs the unit suite, the declaration check and the manifest
+# check. That stage is not a parent of the demo image, so `docker build .` does not run it.
+# The TLS suite mints certificates with the openssl command.
+FROM node:26.13.1-alpine AS test
+WORKDIR /src
+RUN apk add --no-cache openssl
+COPY package.json package-lock.json VERSION ./
+COPY packages/oidc-caep-client/package.json packages/oidc-caep-client/
+COPY demo/package.json demo/
+RUN npm ci --workspaces --include-workspace-root
+COPY . .
+RUN npm test && npm run test:types && node scripts/version.mjs --check-manifests
+
 FROM node:26.13.1-alpine
 
 ENV NODE_ENV=production

@@ -6,7 +6,7 @@ The server-side confidential client is [oidc-caep-risc-nodejs](https://github.co
 
 Documentation: <https://rcbj.github.io/oidc-caep-client/>. The license is the MIT License in `LICENSE`. The Business Source License used by iya-sts does not apply here.
 
-Node.js 24.22.1 or later. That is the engines field, `.nvmrc`, and the only version in the test matrix. It is the release that fixes HTTP2Shell (CVE-2026-111497).
+Node.js 24.22.1 or later. That is the engines field and `.nvmrc`. Continuous integration runs the suite with `docker build --target test` in the Node 26.13.1 image. 24.22.1 is the release that fixes HTTP2Shell (CVE-2026-111497).
 
 ## Layout
 
@@ -46,15 +46,12 @@ The redirect is `location.origin` plus `/callback`. The package README and the g
 ## Tests
 
 ```sh
-npm ci
-npm test
-npm run test:types
-npm run version:check
+docker build --target test .
 ```
 
-`npm test` runs `node:test` on `packages/oidc-caep-client/test/*.test.js` and `scripts/*.test.mjs`, against a strict in-memory provider and SSF transmitter injected through the library's `fetch` option. `test:types` builds the declarations and type-checks a TypeScript consumer and a `// @ts-check` consumer, including the `ts` examples in the documentation. `version:check` fails unless every manifest is `M.N.0`.
+The test stage runs `npm test`, `npm run test:types` and the manifest check. `npm test` runs `node:test` on `packages/oidc-caep-client/test/*.test.js` and `scripts/*.test.mjs`, against a strict in-memory provider and SSF transmitter injected through the library's `fetch` option. `test:types` builds the declarations and type-checks a TypeScript consumer and a `// @ts-check` consumer, including the `ts` examples in the documentation. `version:check` fails unless every manifest is `M.N.0`. The stage installs `openssl` because the TLS suite mints certificates with it. It is not the default target, so `docker build .` still produces the demo. Do not run Node or npm on the host for the suite.
 
-`.github/workflows/tests.yml` also builds the demo image and checks the page. That job publishes host port 3000. Do not run it while a demo is already bound there. The in-process commands above do not need the container.
+`.github/workflows/tests.yml` runs that build on every push and pull request, then builds the demo image and checks the page. The demo job publishes host port 3000. Do not run it while a demo is already bound there.
 
 ## Live test and the nightly suite
 
@@ -68,7 +65,7 @@ The demo's signal handlers await `accounts.end()`. Ending an account stops its s
 
 TLS: the host script takes the one self-signed certificate from the chain `GET /tls/server-certificate` serves (`CN = sts Root CA`), verifies iya-sts against it, and mounts it into the browser container, which adds it to Chromium's NSS database (`certutil`, trust `C,,`). The browser is never told to ignore certificate errors. Container names: `iya-sts-live-oidc-caep-client`, `oidc-caep-client-live-demo`, `oidc-caep-client-live-browser`; images `oidc-caep-client-live:demo` and `oidc-caep-client-live:browser`. Never bind 3000, 8081 or 18481 to 18495.
 
-`.github/workflows/nightly.yml` runs at 06:15 UTC (`15 6 * * *`) and on demand: the unit suite in `node:24.22.1-bookworm-slim`, then the live test. That image has no `openssl`, and `scripts/register-iya-sts-client.test.mjs` mints the TLS suite's certificates with it, so the job installs `openssl` before `npm test` (#74). `tests.yml` has no schedule.
+`.github/workflows/nightly.yml` runs at 06:15 UTC (`15 6 * * *`) and on demand: `docker build --target test .`, then the live test. The test stage installs `openssl` because `scripts/register-iya-sts-client.test.mjs` mints the TLS suite's certificates with it (#74). `tests.yml` has no schedule.
 
 ## Demo
 

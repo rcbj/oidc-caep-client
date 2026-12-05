@@ -7,9 +7,10 @@ title: Development and releases
 ## Tests
 
 ```sh
-npm install
-npm test
+docker build --target test .
 ```
+
+That image runs `npm test`, `npm run test:types` and the manifest check.
 
 `npm run test:types` builds the TypeScript declarations from the source's JSDoc (`types/`, not committed; `npm pack` builds them too) and type-checks two consumers through the package's `exports`: a TypeScript file and a `// @ts-check` JavaScript file, each with deliberate mistakes that must still fail. It also compiles every ```` ```ts ```` example in the documentation, so an example that no longer matches the API fails the check.
 
@@ -36,7 +37,7 @@ cd tools/apidocs && npm ci && npm run build   # writes _site_api/api and _site_a
 
 | Workflow | Runs on | Does |
 |---|---|---|
-| [`tests.yml`](https://github.com/rcbj/oidc-caep-client/blob/main/.github/workflows/tests.yml) | every push and pull request | `npm test`, then builds the demo container and smoke-tests the page, its headers and the modules it loads |
+| [`tests.yml`](https://github.com/rcbj/oidc-caep-client/blob/main/.github/workflows/tests.yml) | every push and pull request | `docker build --target test` (`npm test`, `npm run test:types`, the manifest check), then builds the demo container and smoke-tests the page, its headers and the modules it loads |
 | [`npm-publish.yml`](https://github.com/rcbj/oidc-caep-client/blob/main/.github/workflows/npm-publish.yml) | pushes to `main` and `develop` that change the package | tests, stamps the version, packs and publishes to npm with provenance |
 | [`pages.yml`](https://github.com/rcbj/oidc-caep-client/blob/main/.github/workflows/pages.yml) | pushes to `main` that change the docs or the library's source | builds this site and the API references, and deploys them |
 
