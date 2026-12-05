@@ -1,4 +1,4 @@
+# The test stage copies the tree. The tests and docs/index.md (the type check's
+# examples) stay in the context. The demo stage copies src and demo only.
 **/node_modules
-**/test
 .git
-*.md

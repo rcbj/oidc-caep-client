@@ -22,20 +22,6 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Unit suite
-        run: |
-          docker run --rm -v "$PWD":/src:ro node:24.22.1-bookworm-slim sh -ec '
-            # The TLS suite mints certificates with openssl. The slim image
-            # does not ship it (spawnSync openssl ENOENT, #74).
-            export DEBIAN_FRONTEND=noninteractive
-            apt-get update
-            apt-get install -y --no-install-recommends openssl
-            rm -rf /var/lib/apt/lists/*
-            mkdir /app && cd /src
-            tar --exclude=./node_modules --exclude=./.git -cf - . | tar -xf - -C /app
-            cd /app
-            npm ci --no-audit --no-fund
-            npm test
-            npm run test:types
-            node scripts/version.mjs --check-manifests'
+        run: docker build --target test .
       - name: Live iya-sts
         run: python3 scripts/live_iya_sts.py
