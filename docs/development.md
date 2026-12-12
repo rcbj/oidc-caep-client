@@ -23,7 +23,7 @@ The tests run with `node:test` against a strict in-memory OpenID Provider and SS
 - the SSF receiver: polling, catch-up, SET validation, acknowledgement and redelivery;
 - that the library imports no Node.js built-ins.
 
-Node.js 24.22.1 or later is required (`.nvmrc`), the release that fixes HTTP2Shell (CVE-2026-111497).
+Node.js 24.22.1 or later is required (`.nvmrc`), the release that fixes HTTP2Shell (CVE-2026-111497). Node.js 24.8 is the oldest whose `node:crypto` has every signature algorithm the library verifies; continuous integration runs the suite on 24.22.1 as well as 26.13.1.
 
 ## API references
 
@@ -37,7 +37,7 @@ cd tools/apidocs && npm ci && npm run build   # writes _site_api/api and _site_a
 
 | Workflow | Runs on | Does |
 |---|---|---|
-| [`tests.yml`](https://github.com/rcbj/oidc-caep-client/blob/main/.github/workflows/tests.yml) | every push and pull request | `docker build --target test` (`npm test`, `npm run test:types`, the manifest check), then builds the demo container and smoke-tests the page, its headers and the modules it loads |
+| [`tests.yml`](https://github.com/rcbj/oidc-caep-client/blob/main/.github/workflows/tests.yml) | every push and pull request | `docker build --target test` (`npm test`, `npm run test:types`, the manifest check) in the Node 26.13.1 image, the same in node:24.22.1-alpine (the engines floor), then builds the demo container and smoke-tests the page, its headers and the modules it loads |
 | [`npm-publish.yml`](https://github.com/rcbj/oidc-caep-client/blob/main/.github/workflows/npm-publish.yml) | pushes to `main` and `develop` that change the package | tests, stamps the version, packs and publishes to npm with provenance |
 | [`pages.yml`](https://github.com/rcbj/oidc-caep-client/blob/main/.github/workflows/pages.yml) | pushes to `main` that change the docs or the library's source | builds this site and the API references, and deploys them |
 
