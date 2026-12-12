@@ -883,7 +883,7 @@ describe('dynamic client registration', () => {
     await assert.rejects(OIDCClient.register(op.metadata, request(), { fetch: op.fetch }), /confidential/);
     op = await createStubProvider({ registrationOverride: { id_token_signed_response_alg: 'RS256' } });
     await assert.rejects(OIDCClient.register(op.metadata, request(), { fetch: op.fetch }), (e) => e.code === 'registration_mismatch');
-    await assert.rejects(registerClient(op.metadata, { ...request(), id_token_signed_response_alg: 'ML-DSA-65' }, { fetch: op.fetch }), /cannot verify/);
+    await assert.rejects(registerClient(op.metadata, { ...request(), id_token_signed_response_alg: 'HS256' }, { fetch: op.fetch }), /cannot verify/);
   });
 });
 

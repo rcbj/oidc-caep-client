@@ -1,6 +1,6 @@
 # oidc-caep-client
 
-A public OpenID Connect client for a browser application, and a CAEP receiver. Authorization Code with PKCE (S256), PAR when the provider offers it, and DPoP. Tokens stay in the page. The source is JavaScript with JSDoc, and the only runtime dependency is `jose`. It imports no Node.js built-in.
+A public OpenID Connect client for a browser application, and a CAEP receiver. Authorization Code with PKCE (S256), PAR when the provider offers it, and DPoP. Tokens stay in the page. The source is JavaScript with JSDoc. The runtime dependencies are `jose` and, for the JWS algorithms browsers' WebCrypto lacks, `@noble/post-quantum`, `@noble/curves` and `@noble/hashes` (MIT, audited), which `src/jws.js` imports lazily. It imports no Node.js built-in.
 
 The server-side confidential client is [oidc-caep-risc-nodejs](https://github.com/rcbj/oidc-caep-risc-nodejs). The native macOS counterpart is [swift-oidc-caep-native-app](https://github.com/rcbj/swift-oidc-caep-native-app) (product `OIDCCAEPClient`).
 
@@ -12,7 +12,7 @@ Node.js 24.22.1 or later. That is the engines field and `.nvmrc`. Continuous int
 
 | Path | What it is |
 |---|---|
-| `packages/oidc-caep-client` | The library published to npm as `oidc-caep-client`, version line 0.2. Source is `src/*.js` (`oidc-client.js`, `dpop.js`, `pkce.js`, `token-manager.js`, `accounts.js`, `caep/`). Tests are `test/`. The package is published from the source. `npm run build:types` writes declarations under `types/`, which is not committed. |
+| `packages/oidc-caep-client` | The library published to npm as `oidc-caep-client`, version line 0.2. Source is `src/*.js` (`oidc-client.js`, `jws.js` (verifies every algorithm in `algs.js`: jose for RS/PS/ES/Ed25519, noble for the rest), `dpop.js`, `pkce.js`, `token-manager.js`, `accounts.js`, `caep/`). Tests are `test/`. The package is published from the source. `npm run build:types` writes declarations under `types/`, which is not committed. |
 | `demo` | The static demo. `demo/server.js` serves `demo/public/` (`app.js`, `oidc.json`). |
 | `scripts` | `register-iya-sts-client.mjs` registers the public client on iya-sts; it verifies every call against `--ca` (the live driver passes the root it checked), or against the root taken on first use, and writes a generated test-user password to `demo/generated/<user>.password` (0600) rather than printing it. `version.mjs` stamps the published version. |
 | `docs` | The GitHub Pages site. |
@@ -49,7 +49,7 @@ The redirect is `location.origin` plus `/callback`. The package README and the g
 docker build --target test .
 ```
 
-The test stage runs `npm test`, `npm run test:types` and the manifest check. `npm test` runs `node:test` on `packages/oidc-caep-client/test/*.test.js` and `scripts/*.test.mjs`, against a strict in-memory provider and SSF transmitter injected through the library's `fetch` option. `test:types` builds the declarations and type-checks a TypeScript consumer and a `// @ts-check` consumer, including the `ts` examples in the documentation. `version:check` fails unless every manifest is `M.N.0`. The stage installs `openssl` because the TLS suite mints certificates with it. It is not the default target, so `docker build .` still produces the demo. Do not run Node or npm on the host for the suite.
+The test stage runs `npm test`, `npm run test:types` and the manifest check. `npm test` runs `node:test` on `packages/oidc-caep-client/test/*.test.js` and `scripts/*.test.mjs`, against a strict in-memory provider and SSF transmitter injected through the library's `fetch` option. `test/signature-algorithms.test.js` runs the iya-sts interop vectors in `test/fixtures/sig-interop/` (data only; regenerate with `sig-interop-vectors/generate.mjs`) through `SSFReceiver.validateSet`, signs an ID token in every listed algorithm (`test/support/test-signers.js`), and fails if an algorithm in `ASYMMETRIC_JWS_ALGS` has no passing vector. `test:types` builds the declarations and type-checks a TypeScript consumer and a `// @ts-check` consumer, including the `ts` examples in the documentation. `version:check` fails unless every manifest is `M.N.0`. The stage installs `openssl` because the TLS suite mints certificates with it. It is not the default target, so `docker build .` still produces the demo. Do not run Node or npm on the host for the suite.
 
 `.github/workflows/tests.yml` runs that build on every push and pull request, then builds the demo image and checks the page. The demo job publishes host port 3000. Do not run it while a demo is already bound there.
 

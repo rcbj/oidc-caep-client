@@ -74,7 +74,7 @@ iya-sts can keep several people signed in to one browser (`authn.multipleAccount
 
 ## The server
 
-[`demo/server.js`](https://github.com/rcbj/oidc-caep-client/blob/main/demo/server.js) serves the page (also at `/callback`), `/oidc.json`, the library and `jose` as ES modules, with no bundler. Its headers:
+[`demo/server.js`](https://github.com/rcbj/oidc-caep-client/blob/main/demo/server.js) serves the page (also at `/callback`), `/oidc.json`, the library, `jose` and the `@noble/*` signature modules as ES modules, with no bundler (the page fetches the noble modules only for a token in an algorithm WebCrypto lacks). Its headers:
 
 - **CSP:** scripts only from this origin, plus the inline import map by its hash; no `eval`; no framing.
 - **`Referrer-Policy: no-referrer`:** the authorization code arrives in the URL.

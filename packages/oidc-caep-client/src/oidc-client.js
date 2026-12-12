@@ -1,5 +1,6 @@
-import { createRemoteJWKSet, customFetch, decodeProtectedHeader, errors as joseErrors, jwtVerify } from 'jose';
+import { createRemoteJWKSet, customFetch, decodeProtectedHeader, errors as joseErrors } from 'jose';
 import { ASYMMETRIC_JWS_ALGS, SUPPORTED_ID_TOKEN_ALGS } from './algs.js';
+import { verifyJwt } from './jws.js';
 import { discoverOpenIdProvider, validateOpenIdProviderMetadata } from './discovery.js';
 import { DPOP_ALGS, DPoPKey, DPoPNonceCache, MemoryKeyStore, wantsDpopNonce } from './dpop.js';
 import { OAuthError, OIDCClientError, ValidationError } from './errors.js';
@@ -590,7 +591,7 @@ export class OIDCClient extends Emitter {
     let claims;
     if ((res.headers.get('content-type') ?? '').includes('application/jwt')) {
       const jwt = await res.text();
-      ({ payload: claims } = await jwtVerify(jwt, this.#jwks, {
+      ({ payload: claims } = await verifyJwt(jwt, this.#jwks, {
         algorithms: this.#config.userinfoSignedResponseAlg ? [this.#config.userinfoSignedResponseAlg] : ASYMMETRIC_JWS_ALGS,
         issuer: this.metadata.issuer,
         audience: this.#config.clientId,
@@ -705,7 +706,7 @@ export class OIDCClient extends Emitter {
 
     let claims;
     try {
-      ({ payload: claims } = await jwtVerify(idToken, this.#jwks, {
+      ({ payload: claims } = await verifyJwt(idToken, this.#jwks, {
         algorithms: [expectedAlg],
         issuer: this.metadata.issuer,
         audience: c.clientId,

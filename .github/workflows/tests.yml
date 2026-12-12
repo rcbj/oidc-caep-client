@@ -107,7 +107,7 @@ jobs:
 
           # The configuration file and the modules the import map names.
           curl -sf "${BASE}/oidc.json" | jq -e '.metadataUrl and .client_id and .scopes' >/dev/null || fail "/oidc.json is incomplete"
-          for path in /lib/index.js /lib/caep/ssf-receiver.js /vendor/jose/index.js /app.js /styles.css; do
+          for path in /lib/index.js /lib/caep/ssf-receiver.js /lib/jws.js /vendor/jose/index.js /vendor/noble-post-quantum/ml-dsa.js /vendor/noble-curves/ed448.js /vendor/noble-hashes/sha3.js /app.js /styles.css; do
             code="$(curl -s -o /dev/null -w '%{http_code}' "${BASE}${path}")"
             [ "$code" = 200 ] || fail "GET ${path} answered ${code}"
           done

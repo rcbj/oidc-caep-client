@@ -6,6 +6,8 @@
  *   /                 the SPA (also at /callback, the redirect URI)
  *   /lib/             the oidc-caep-client library, as ES modules
  *   /vendor/jose/     jose's Web-API build, which the library imports
+ *   /vendor/noble-<name>/ @noble/post-quantum, @noble/curves and @noble/hashes, which the library imports
+ *                     only for a token in an algorithm WebCrypto lacks (ML-DSA, SLH-DSA, Ed448, ES256K)
  * with the response headers a browser-based OAuth client should have (see securityHeaders()).
  */
 import { createHash } from 'node:crypto';
@@ -24,6 +26,9 @@ const require = createRequire(import.meta.url);
 const PUBLIC_DIR = join(here, 'public');
 const LIB_DIR = dirname(require.resolve('oidc-caep-client'));
 const JOSE_DIR = dirname(require.resolve('jose'));
+// The noble packages are ES modules only; each has a top-level utils.js to find its directory by.
+const NOBLE_DIRS = Object.fromEntries(['post-quantum', 'curves', 'hashes']
+  .map((name) => [name, dirname(fileURLToPath(import.meta.resolve(`@noble/${name}/utils.js`)))]));
 
 // The page carries one inline script: its import map (external import maps are not supported
 // everywhere). The CSP allows exactly that script by hash and nothing else inline.
@@ -74,6 +79,7 @@ app.get(['/', '/index.html', '/callback'], sendIndex);
 
 app.use('/lib', express.static(LIB_DIR, { index: false }));
 app.use('/vendor/jose', express.static(JOSE_DIR, { index: false }));
+for (const [name, dir] of Object.entries(NOBLE_DIRS)) app.use(`/vendor/noble-${name}`, express.static(dir, { index: false }));
 app.use(express.static(PUBLIC_DIR, { index: false }));
 
 app.listen(PORT, () => {
