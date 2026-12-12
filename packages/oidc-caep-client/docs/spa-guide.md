@@ -100,7 +100,7 @@ Two settings look similar but **don't** grant a scope:
 npm install oidc-caep-client
 ```
 
-That adds `"oidc-caep-client": "^0.2.0"` to the `dependencies` in your `package.json`, and installs its one dependency, [`jose`](https://github.com/panva/jose). Versions are ordinary semver, so `^0.2.0` takes every later 0.2 release; pin one version instead for reproducible builds. `npm install oidc-caep-client@next` gets the latest pre-release, when there is one newer than `latest`. The README's [Installing](../README.md#installing) section has the details.
+That adds `"oidc-caep-client": "^0.2.0"` to the `dependencies` in your `package.json`, and installs its dependencies, [`jose`](https://github.com/panva/jose) and the `@noble/*` signature libraries (loaded only for a token in an algorithm WebCrypto lacks, such as ML-DSA). Versions are ordinary semver, so `^0.2.0` takes every later 0.2 release; pin one version instead for reproducible builds. `npm install oidc-caep-client@next` gets the latest pre-release, when there is one newer than `latest`. The README's [Installing](../README.md#installing) section has the details.
 
 **TypeScript.** The package ships its own declarations, so a TypeScript app imports it the same way and gets the types, e.g. `type SecurityEvent` for an event handler's parameter. Set `"module": "NodeNext"` or your bundler's resolution so TypeScript reads the package's `exports`. The examples below are JavaScript; they compile as TypeScript unchanged.
 
@@ -109,11 +109,11 @@ That adds `"oidc-caep-client": "^0.2.0"` to the `dependencies` in your `package.
 The library is plain ES modules. With a bundler, `import { OIDCClient } from 'oidc-caep-client'` just works. Without one, serve both packages from `node_modules` and add an import map, as the demo does:
 
 ```html
-<script type="importmap">{"imports":{"jose":"/vendor/jose/index.js","oidc-caep-client":"/lib/index.js"}}</script>
+<script type="importmap">{"imports":{"jose":"/vendor/jose/index.js","oidc-caep-client":"/lib/index.js","@noble/post-quantum/":"/vendor/noble-post-quantum/","@noble/curves/":"/vendor/noble-curves/","@noble/hashes/":"/vendor/noble-hashes/"}}</script>
 <script type="module" src="/app.js"></script>
 ```
 
-Serve `node_modules/oidc-caep-client/src/` at `/lib/`, and `jose`'s browser build (`node_modules/jose/dist/webapi/`) at `/vendor/jose/`.
+Serve `node_modules/oidc-caep-client/src/` at `/lib/`, `jose`'s browser build (`node_modules/jose/dist/webapi/`) at `/vendor/jose/`, and `node_modules/@noble/post-quantum/`, `@noble/curves/` and `@noble/hashes/` at `/vendor/noble-post-quantum/`, `/vendor/noble-curves/` and `/vendor/noble-hashes/`. The page only fetches the noble modules when a token is signed with an algorithm WebCrypto lacks (ML-DSA, SLH-DSA, the composites, Ed448, ES256K).
 
 ### Serve the page at the callback path too
 
@@ -391,7 +391,7 @@ Pass `onEventReceived: null` to turn it off. If it throws, `onError` gets the er
 
 Every event (a signed SET) is refused unless all of these hold:
 
-- **The signature** verifies against the transmitter's keys, uses an asymmetric algorithm, and has `typ: secevent+jwt`.
+- **The signature** verifies against the transmitter's keys, uses one of the library's asymmetric algorithms (RSA, ECDSA, EdDSA on Ed25519 or Ed448, ES256K, ML-DSA, SLH-DSA, composite ML-DSA; see the README's [Signature algorithms](../README.md#signature-algorithms)), and has `typ: secevent+jwt`.
 - **`iss`** is the transmitter.
 - **`aud`** is your stream's.
 - **`iat`** isn't in the future. There's no age limit by default, so events queued while nobody was polling are still acted on when the receiver catches up.

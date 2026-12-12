@@ -6,7 +6,7 @@ An OpenID Connect client library for **browser apps**, usable from JavaScript an
 - caching tokens and refreshing them before they expire;
 - subscribing to **CAEP** events through the OpenID Shared Signals Framework, with **one handler per CAEP event**.
 
-It uses Web APIs only (`fetch`, WebCrypto, `URL`, Web Storage, IndexedDB), so it runs in browsers and in Node.js 24.22.1 or later (the release that fixes HTTP2Shell, CVE-2026-111497). Its only dependency is [`jose`](https://github.com/panva/jose).
+It uses Web APIs only (`fetch`, WebCrypto, `URL`, Web Storage, IndexedDB), so it runs in browsers and in Node.js 24.22.1 or later (the release that fixes HTTP2Shell, CVE-2026-111497). Its dependencies are [`jose`](https://github.com/panva/jose) and, for the signature algorithms WebCrypto lacks, the audited pure-JavaScript [`@noble/post-quantum`](https://github.com/paulmillr/noble-post-quantum), [`@noble/curves`](https://github.com/paulmillr/noble-curves) and [`@noble/hashes`](https://github.com/paulmillr/noble-hashes) (all MIT).
 
 **New to the library?** [Building a browser single-page app](docs/spa-guide.md) walks through it step by step: setting up the identity provider, serving the page, sign-in, storage, calling APIs, CAEP events and sign-out. This README is the reference.
 
@@ -46,13 +46,35 @@ The exported types include `OIDCClientConfig`, `SSFReceiverConfig`, `SecurityEve
 **Loading it in the browser.**
 
 - **With a bundler** (Vite, webpack, esbuild, Rollup): `import { OIDCClient } from 'oidc-caep-client'`. It's plain ES modules, so nothing needs configuring.
-- **Without a bundler:** serve `node_modules/oidc-caep-client/src/` and `jose`'s browser build (`node_modules/jose/dist/webapi/`), and map them in an import map, as the demo does:
+- **Without a bundler:** serve `node_modules/oidc-caep-client/src/`, `jose`'s browser build (`node_modules/jose/dist/webapi/`) and the three `@noble/*` package directories, and map them in an import map, as the demo does:
 
   ```html
-  <script type="importmap">{"imports":{"jose":"/vendor/jose/index.js","oidc-caep-client":"/lib/index.js"}}</script>
+  <script type="importmap">{"imports":{"jose":"/vendor/jose/index.js","oidc-caep-client":"/lib/index.js","@noble/post-quantum/":"/vendor/noble-post-quantum/","@noble/curves/":"/vendor/noble-curves/","@noble/hashes/":"/vendor/noble-hashes/"}}</script>
   ```
 
-The package's one dependency, [`jose`](https://github.com/panva/jose), is installed with it. Under Node.js (tests, server-side tools) it needs Node.js 24.22.1 or later (`engines`).
+Its dependencies, `jose` and the `@noble/*` packages, are installed with it. The `@noble/*` modules are imported only when a token uses an algorithm WebCrypto lacks ([Signature algorithms](#signature-algorithms)). Under Node.js (tests, server-side tools) it needs Node.js 24.22.1 or later (`engines`).
+
+## Signature algorithms
+
+ID tokens, signed UserInfo responses and Security Event Tokens are verified with any of these JWS algorithms (`ASYMMETRIC_JWS_ALGS`, also `SUPPORTED_ID_TOKEN_ALGS`). The verifier chooses the algorithm from its allow-list and the key, never from the token alone (RFC 8725 §3.1).
+
+| Algorithms | Specification | Verified by |
+|---|---|---|
+| `RS256` `RS384` `RS512` `PS256` `PS384` `PS512` | RFC 7518 (RSA keys of 2048 bits or more) | jose, WebCrypto |
+| `ES256` `ES384` `ES512` | RFC 7518 | jose, WebCrypto |
+| `EdDSA` with an Ed25519 key, `Ed25519` | RFC 8037, RFC 9864 | jose, WebCrypto |
+| `EdDSA` with an Ed448 key | RFC 8037 (the key's `crv` decides the curve) | @noble/curves |
+| `ES256K` | RFC 8812 | @noble/curves |
+| `ML-DSA-44` `ML-DSA-65` `ML-DSA-87` | FIPS 204, RFC 9964 (`AKP` keys) | @noble/post-quantum |
+| `SLH-DSA-SHA2-128s` `SLH-DSA-SHAKE-128s` | FIPS 205 | @noble/post-quantum |
+| `ML-DSA-44-ES256` `ML-DSA-65-ES256` `ML-DSA-65-ES384` `ML-DSA-87-ES384` `ML-DSA-44-Ed25519` | draft-ietf-jose-pq-composite-sigs-07 (and the -03 ECDSA encoding) | @noble/post-quantum and WebCrypto |
+| `ML-DSA-65-Ed25519` `ML-DSA-87-Ed448` | draft-ietf-jose-pq-composite-sigs-03 | @noble/post-quantum, WebCrypto, @noble/curves |
+
+There is no `HS256`/`HS384`/`HS512`: a public client has no secret to check a MAC with.
+
+Browsers' WebCrypto has no ML-DSA, SLH-DSA, Ed448 or secp256k1, so those are verified in JavaScript by the audited, MIT-licensed noble libraries. They are loaded with dynamic `import()` the first time a token needs them: a bundler puts them in separate chunks, and a page whose provider signs with RS256 or ES256 never downloads them. Measured with esbuild (minified, gzipped): ML-DSA about 28 KB (10 KB), SLH-DSA 36 KB (12 KB), Ed448 38 KB (14 KB), secp256k1 46 KB (17 KB), SHAKE256 11 KB (4 KB); they share @noble/hashes, so loading several costs less than the sum. Without a bundler, map the `@noble/*` prefixes in the import map (see [Installing](#installing)). An ML-DSA signature takes a few milliseconds to verify and an SLH-DSA one some tens of milliseconds.
+
+A composite signature is valid only when both its ML-DSA half and its traditional half verify. The ECDSA composites accept both encodings providers use: draft -07 (`0x04 || x || y` key, DER signature) and draft -03 (`x || y`, `r || s`).
 
 ## Security features
 
@@ -73,7 +95,7 @@ These follow RFC 9700 (the OAuth 2.0 Security Best Current Practice), OpenID Con
 | **Refresh tokens** | Rotation is handled. Concurrent refreshes are merged into one request, so rotation stays safe. With DPoP, refresh tokens are sender-constrained, as RFC 9700 §2.2.2 recommends for public clients. A refreshed ID token must keep the original `iss`, `sub`, `aud` and `azp` (OIDC Core §12.2). A deletion waits for a refresh in flight, so revoked tokens are never written back. |
 | **Logout** | RP-Initiated Logout with its own single-use, expiring `state`, validated on return (`validateEndSessionCallback()`). `TokenManager.delete(key, { revoke: true })` and `AccountManager.signOut()` revoke the tokens (RFC 7009); `createEndSessionRequest()` alone does not. |
 | **Token storage** | A token set's `claims` come only from a validated ID token; a stored record without them is never filled in by decoding the ID token. `TokenManager`: memory by default (`MemoryTokenStore`). `AccountManager`: IndexedDB by default only when DPoP is on, otherwise memory; a persistent store without DPoP logs a warning. The response cannot set the token set's prototype, methods, `claims` or expiry. |
-| **UserInfo** | The response `sub` must equal the ID token's: `expectedSub`, or by default the TokenSet's ID token `sub` (OIDC Core §5.3.2). A signed UserInfo response is verified with an asymmetric algorithm (`userinfoSignedResponseAlg` pins one). |
+| **UserInfo** | The response `sub` must equal the ID token's: `expectedSub`, or by default the TokenSet's ID token `sub` (OIDC Core §5.3.2). A signed UserInfo response is verified with one of the [signature algorithms](#signature-algorithms) (`userinfoSignedResponseAlg` pins one). |
 
 **Not included:**
 
@@ -240,7 +262,7 @@ Every handler receives `{ type, name, payload, subject, eventTimestamp, initiati
 
 **SET validation.** Every SET must meet all of the following, or it is rejected:
 
-- It is a compact JWS with `typ` `secevent+jwt`, signed with an asymmetric algorithm.
+- It is a compact JWS with `typ` `secevent+jwt`, signed with one of the [signature algorithms](#signature-algorithms).
 - Its signature verifies against the transmitter's JWKS.
 - `iss` matches the transmitter.
 - `aud` matches the stream's `aud` (or the `audience` option). If neither exists, the check fails closed.
