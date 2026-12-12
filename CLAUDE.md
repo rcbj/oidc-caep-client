@@ -6,7 +6,9 @@ The server-side confidential client is [oidc-caep-risc-nodejs](https://github.co
 
 Documentation: <https://rcbj.github.io/oidc-caep-client/>. The license is the MIT License in `LICENSE`. The Business Source License used by iya-sts does not apply here.
 
-Node.js 24.22.1 or later. That is the engines field and `.nvmrc`. Continuous integration runs the suite with `docker build --target test` in the Node 26.13.1 image. 24.22.1 is the release that fixes HTTP2Shell (CVE-2026-111497).
+Node.js 24.22.1 or later. That is the engines field and `.nvmrc`. Continuous integration runs the suite with `docker build --target test` in the Node 26.13.1 image, and again in node:24.22.1-alpine (the `floor` job in `tests.yml`) so the engines floor stays proven. 24.22.1 is the release that fixes HTTP2Shell (CVE-2026-111497); Node.js 24.8 is the oldest whose `node:crypto` has every signature algorithm the library verifies. Do not lower the floor below either.
+
+Signature algorithms: the "Signature algorithms" section of `README.md` and `packages/oidc-caep-client/README.md` (served as the docs site's reference page) names every JWS algorithm the library verifies, in one table, with the runtime notes. Keep both in step with `ASYMMETRIC_JWS_ALGS` in `src/algs.js`. `packages/oidc-caep-client/test/signature-algorithms.test.js` holds them: it runs the iya-sts interop vectors in `test/fixtures/sig-interop` through the public verification paths and fails if an algorithm on the list has no passing vector.
 
 ## Layout
 
