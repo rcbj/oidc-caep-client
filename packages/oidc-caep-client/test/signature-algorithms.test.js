@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { after, before, describe, it } from 'node:test';
 import { ASYMMETRIC_JWS_ALGS, clearDiscoveryCache, OIDCClient, SETValidationError, SSFReceiver, SUPPORTED_ID_TOKEN_ALGS, ValidationError } from '../src/index.js';
@@ -179,6 +180,43 @@ describe('signature algorithms: ID tokens and signed UserInfo', () => {
       // Another payload under the same signature.
       const other = Buffer.from(JSON.stringify(claims('mallory'))).toString('base64url');
       await assert.rejects(c.validateIdToken(`${h}.${other}.${s}`), (e) => e instanceof ValidationError && e.code === 'invalid_id_token');
+    });
+  }
+
+  // at_hash (OIDC Core §3.1.3.6) per alg: iya-sts's table (sig-interop-vectors/SPEC.md, addendum), one row each.
+  const AT_HASH = {
+    RS256: 'sha256', PS256: 'sha256', ES256: 'sha256', ES256K: 'sha256',
+    RS384: 'sha384', PS384: 'sha384', ES384: 'sha384',
+    RS512: 'sha512', PS512: 'sha512', ES512: 'sha512',
+    EdDSA: 'sha512', 'EdDSA-Ed448': 'sha512', Ed25519: 'sha512',
+    'ML-DSA-44': 'sha256', 'ML-DSA-65': 'sha384', 'ML-DSA-87': 'sha512',
+    'SLH-DSA-SHA2-128s': 'sha256', 'SLH-DSA-SHAKE-128s': 'sha256',
+    'ML-DSA-44-ES256': 'sha256', 'ML-DSA-65-ES256': 'sha256',
+    'ML-DSA-65-ES384': 'sha384', 'ML-DSA-87-ES384': 'sha384',
+    'ML-DSA-44-Ed25519': 'sha512', 'ML-DSA-65-Ed25519': 'sha512',
+    'ML-DSA-87-Ed448': 'shake256/114',
+  };
+  const accessToken = 'at-0123456789abcdef';
+  const atHash = (hash) => {
+    const d = hash === 'shake256/114' ? createHash('shake256', { outputLength: 114 }).update(accessToken).digest() : createHash(hash).update(accessToken).digest();
+    return d.subarray(0, d.length / 2).toString('base64url');
+  };
+
+  it('the at_hash table has a row for every case', () => {
+    assert.deepEqual(Object.keys(AT_HASH).sort(), [...cases].sort());
+    // The known-answer check for the one row no other library computes: SHAKE256, 114 octets, left 57.
+    assert.equal(Buffer.from(atHash('shake256/114'), 'base64url').length, 57);
+  });
+
+  for (const [name, hash] of Object.entries(AT_HASH)) {
+    it(`${name}: at_hash is the left half of ${hash.toUpperCase()}, and another hash is refused`, async () => {
+      const signer = signers.get(name);
+      const c = await client(signer.alg);
+      const good = await signer.sign({}, { ...claims(), at_hash: atHash(hash) });
+      assert.equal((await c.validateIdToken(good, { accessToken })).sub, 'alice');
+      const other = hash === 'sha256' ? 'sha512' : 'sha256';
+      const bad = await signer.sign({}, { ...claims(), at_hash: atHash(other) });
+      await assert.rejects(c.validateIdToken(bad, { accessToken }), /at_hash/);
     });
   }
 

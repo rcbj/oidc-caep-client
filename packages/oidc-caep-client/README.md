@@ -74,6 +74,8 @@ There is no `HS256`/`HS384`/`HS512`: a public client has no secret to check a MA
 
 Browsers' WebCrypto has no ML-DSA, SLH-DSA, Ed448 or secp256k1, so those are verified in JavaScript by the audited, MIT-licensed noble libraries. They are loaded with dynamic `import()` the first time a token needs them: a bundler puts them in separate chunks, and a page whose provider signs with RS256 or ES256 never downloads them. Measured with esbuild (minified, gzipped): ML-DSA about 28 KB (10 KB), SLH-DSA 36 KB (12 KB), Ed448 38 KB (14 KB), secp256k1 46 KB (17 KB), SHAKE256 11 KB (4 KB); they share @noble/hashes, so loading several costs less than the sum. Without a bundler, map the `@noble/*` prefixes in the import map (see [Installing](#installing)). An ML-DSA signature takes a few milliseconds to verify and an SLH-DSA one some tens of milliseconds.
 
+An ID token's `at_hash` uses the hash iya-sts uses for its `alg`, from an explicit table: SHA-256 for RS256/PS256/ES256/ES256K, ML-DSA-44, both SLH-DSA and the ES256 composites; SHA-384 for the 384 algorithms, ML-DSA-65 and the ES384 composites; SHA-512 for the 512 algorithms, `EdDSA` (both curves), `Ed25519`, ML-DSA-87 and the Ed25519 composites; SHAKE256 with a 114-octet output for ML-DSA-87-Ed448.
+
 A composite signature is valid only when both its ML-DSA half and its traditional half verify. The ECDSA composites accept both encodings providers use: draft -07 (`0x04 || x || y` key, DER signature) and draft -03 (`x || y`, `r || s`).
 
 ## Security features

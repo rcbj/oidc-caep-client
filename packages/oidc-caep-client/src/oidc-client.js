@@ -822,9 +822,34 @@ function toParams(input) {
   return new URLSearchParams(Object.entries(input ?? {}).filter(([, v]) => typeof v === 'string'));
 }
 
+/**
+ * The hash behind at_hash for each ID token alg (OIDC Core §3.1.3.6: the hash of the JWS alg). No standard
+ * names one for the post-quantum and composite algorithms, so this is iya-sts's table, written out: a rule
+ * on the digits in the name gives ML-DSA-65, ML-DSA-87 and the Ed25519 composites the wrong hash. EdDSA is
+ * SHA-512 on both curves (iya-sts does not switch on the curve), and so is the fully specified `Ed25519`.
+ */
+const TOKEN_HASH = Object.freeze({
+  RS256: 'SHA-256', PS256: 'SHA-256', ES256: 'SHA-256', ES256K: 'SHA-256',
+  RS384: 'SHA-384', PS384: 'SHA-384', ES384: 'SHA-384',
+  RS512: 'SHA-512', PS512: 'SHA-512', ES512: 'SHA-512',
+  EdDSA: 'SHA-512', Ed25519: 'SHA-512',
+  'ML-DSA-44': 'SHA-256', 'ML-DSA-65': 'SHA-384', 'ML-DSA-87': 'SHA-512',
+  'SLH-DSA-SHA2-128s': 'SHA-256', 'SLH-DSA-SHAKE-128s': 'SHA-256',
+  'ML-DSA-44-ES256': 'SHA-256', 'ML-DSA-65-ES256': 'SHA-256',
+  'ML-DSA-65-ES384': 'SHA-384', 'ML-DSA-87-ES384': 'SHA-384',
+  'ML-DSA-44-Ed25519': 'SHA-512', 'ML-DSA-65-Ed25519': 'SHA-512',
+  'ML-DSA-87-Ed448': 'SHAKE256-114',
+});
+
 /** at_hash: left-most half of the hash of the ASCII value, base64url encoded (OIDC Core §3.1.3.6). */
 async function tokenHash(value, { alg }) {
-  const bits = (alg === 'EdDSA' || alg === 'Ed25519') ? '512' : alg.slice(-3);
-  const d = await digest(value, `SHA-${bits}`);
+  const hash = TOKEN_HASH[alg] ?? 'SHA-256';
+  let d;
+  if (hash === 'SHAKE256-114') {
+    const { shake256 } = await import('@noble/hashes/sha3.js');
+    d = shake256(new TextEncoder().encode(value), { dkLen: 114 });
+  } else {
+    d = await digest(value, hash);
+  }
   return base64url(d.subarray(0, d.length / 2));
 }
