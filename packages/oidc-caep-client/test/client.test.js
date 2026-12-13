@@ -1,12 +1,15 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { afterEach, beforeEach, describe, it } from 'node:test';
-import { calculateJwkThumbprint, decodeProtectedHeader, exportJWK, generateKeyPair, importJWK, jwtVerify, SignJWT } from 'jose';
+import { calculateJwkThumbprint, createLocalJWKSet, decodeProtectedHeader, exportJWK, generateKeyPair, importJWK, jwtVerify, SignJWT } from 'jose';
 import {
   AccountManager, CAEP, clearDiscoveryCache, DPoPKey, logEventReceived, needsInteraction, OAuthError, OIDCClient, registerClient, SETValidationError, SSF, SSFReceiver, Subject,
-  MemoryTokenStore, subjectMatches, TokenManager, TransactionStore, WebStorageKeyStore,
+  DPOP_ALGS, generateEncryptionKey, JWE_DECRYPT_FAILED, MemoryKeyStore, MemoryTokenStore, subjectMatches, TokenManager, TransactionStore, WebStorageKeyStore,
 } from '../src/index.js';
 import { onceEvent } from '../src/util.js';
+import { verifyJwt } from '../src/jws.js';
+import { encryptJwe } from './support/jwe-encrypt.js';
+import { jwkThumbprint } from '../src/signer.js';
 
 /**
  * In-memory test double for an OpenID Provider + SSF transmitter that ENFORCES what a strict OP would:
@@ -14,7 +17,9 @@ import { onceEvent } from '../src/util.js';
  * Injected through the library's `fetch` option — no network.
  */
 async function createStubProvider(opts = {}) {
-  const { issuer = 'https://op.test', accessTokenTtl = 3600, registrationOverride = {}, metadataOverride = {} } = opts;
+  const { issuer = 'https://op.test', accessTokenTtl = 3600, registrationOverride = {}, metadataOverride = {}, encryptTo } = opts;
+  // encryptTo { jwk, alg, enc, inner? }: ID tokens and a signed UserInfo response are signed, then encrypted.
+  const seal = async (jws) => (encryptTo ? encryptJwe(encryptTo.inner ?? jws, encryptTo.jwk, encryptTo.alg, encryptTo.enc, { cty: 'JWT' }) : jws);
   const { privateKey, publicKey } = await generateKeyPair('RS256');
   const kid = 'k1';
   const jwks = { keys: [{ ...(await exportJWK(publicKey)), kid, alg: 'RS256', use: 'sig' }] };
@@ -70,7 +75,7 @@ async function createStubProvider(opts = {}) {
   async function idToken(sub, { nonce, accessToken, authTime, typ, iat, sid }) {
     return new SignJWT({ nonce, at_hash: createHash('sha256').update(accessToken).digest().subarray(0, 16).toString('base64url'), auth_time: authTime, acr: state.acr, email: `${sub}@example.com`, email_verified: true, preferred_username: sub, sid })
       .setProtectedHeader({ alg: 'RS256', kid, ...(typ ? { typ } : {}) }).setIssuer(issuer).setSubject(sub)
-      .setAudience(clientId).setIssuedAt(iat ?? now()).setExpirationTime('5m').sign(privateKey);
+      .setAudience(clientId).setIssuedAt(iat ?? now()).setExpirationTime('5m').sign(privateKey).then(seal);
   }
 
   /** Verifies a DPoP proof; answers { jkt } or { error }. */
@@ -78,13 +83,15 @@ async function createStubProvider(opts = {}) {
     if (!proof) return {};
     try {
       const header = decodeProtectedHeader(proof);
-      const key = await importJWK(header.jwk, header.alg);
-      const { payload } = await jwtVerify(proof, key, { typ: 'dpop+jwt', maxTokenAge: 60 });
+      // The library's own verifier: every DPoP algorithm, post-quantum and composite included.
+      if (!(metadata.dpop_signing_alg_values_supported ?? []).includes(header.alg)) return { error: 'invalid_dpop_proof' };
+      const { payload } = await verifyJwt(proof, createLocalJWKSet({ keys: [{ ...header.jwk, alg: header.alg }] }), { typ: 'dpop+jwt', maxTokenAge: 60 });
+      state.dpopAlgs = [...(state.dpopAlgs ?? []), header.alg];
       const u = new URL(url);
       if (payload.htm !== method || payload.htu !== `${u.origin}${u.pathname}`) return { error: 'invalid_dpop_proof' };
       if (accessToken && payload.ath !== b64sha(accessToken)) return { error: 'invalid_dpop_proof' };
       if (state.requireNonce[where] && payload.nonce !== nonceFor(where)) return { error: 'use_dpop_nonce' };
-      return { jkt: await calculateJwkThumbprint(header.jwk, 'sha256') };
+      return { jkt: await jwkThumbprint(header.jwk) };
     } catch {
       return { error: 'invalid_dpop_proof' };
     }
@@ -177,6 +184,11 @@ async function createStubProvider(opts = {}) {
       const auth = await resourceAuth(headers, method, url);
       if (auth.error === 'use_dpop_nonce') return nonceChallenge();
       if (auth.error) return new Response(null, { status: 401, headers: { 'www-authenticate': `Bearer error="${auth.error}"` } });
+      if (encryptTo) {
+        const signed = await new SignJWT({ email: `${auth.at.sub}@example.com` }).setProtectedHeader({ alg: 'RS256', kid })
+          .setIssuer(issuer).setSubject(auth.at.sub).setAudience(clientId).setIssuedAt().sign(privateKey);
+        return new Response(await seal(signed), { status: 200, headers: { 'content-type': 'application/jwt' } });
+      }
       return json({ sub: auth.at.sub, email: `${auth.at.sub}@example.com` });
     }
     if (p === '/revoke') {
@@ -1627,5 +1639,84 @@ describe('browser compatibility', () => {
         assert.doesNotMatch(text, /from ['"]node:|require\(|\bBuffer\b|\bprocess\./, join(dir, f));
       }
     }
+  });
+});
+
+describe('DPoP with every algorithm (iya-sts outbound)', () => {
+  for (const alg of DPOP_ALGS) {
+    it(`signs in with a ${alg} DPoP key when the provider lists ${alg}`, async () => {
+      const provider = await createStubProvider({ metadataOverride: { dpop_signing_alg_values_supported: [alg] } });
+      const client = await OIDCClient.discover({ issuer: provider.issuer, clientId: provider.clientId, redirectUri: REDIRECT, fetch: provider.fetch, transactionStore: memoryStore(), dpop: true });
+      assert.equal(client.dpopKey.alg, alg);
+      assert.equal(client.dpopKey.extractable, !['ES256', 'ES384', 'ES512', 'PS256', 'PS384', 'PS512', 'RS256', 'RS384', 'RS512', 'EdDSA'].includes(alg));
+      const { url } = await client.createAuthorizationRequest();
+      const tokens = await client.callback(provider.authorize(url, 'alice'));
+      assert.equal(tokens.token_type, 'DPoP');
+      assert.ok(provider.state.dpopAlgs.every((a) => a === alg));
+    });
+  }
+
+  it('checks dpop.alg (and a given key) against what the library creates and what the provider lists', async () => {
+    const provider = await createStubProvider({ metadataOverride: { dpop_signing_alg_values_supported: ['ES256', 'ML-DSA-65'] } });
+    const make = (dpop) => OIDCClient.discover({ issuer: provider.issuer, clientId: provider.clientId, redirectUri: REDIRECT, fetch: provider.fetch, transactionStore: memoryStore(), dpop });
+    assert.equal((await make({ alg: 'ML-DSA-65' })).dpopKey.alg, 'ML-DSA-65');
+    await assert.rejects(make({ alg: 'PS256' }), /does not accept DPoP proofs signed PS256/);
+    await assert.rejects(make({ alg: 'HS256' }), /not a DPoP algorithm this library creates/);
+    await assert.rejects(make({ alg: 'Ed448' }), /rcbj\/iya-sts#2708/);
+    await assert.rejects(make({ key: await DPoPKey.create({ alg: 'ES384' }) }), /does not accept DPoP proofs signed ES384/);
+    await assert.rejects(DPoPKey.create({ alg: 'Ed448' }), /rcbj\/iya-sts#2708/);
+  });
+
+  it('keeps a byte-held key (ML-DSA-44) in Web Storage and reloads the same thumbprint; it is extractable', async () => {
+    const data = new Map();
+    const storage = { getItem: (k) => data.get(k) ?? null, setItem: (k, v) => data.set(k, v), removeItem: (k) => data.delete(k) };
+    const key = await DPoPKey.loadOrCreate(new WebStorageKeyStore({ storage, key: 'd' }), { alg: 'ML-DSA-44' });
+    const again = await DPoPKey.loadOrCreate(new WebStorageKeyStore({ storage, key: 'd' }), { alg: 'ML-DSA-44' });
+    assert.equal(again.thumbprint, key.thumbprint);
+    assert.equal(again.extractable, true);
+    const mem = new MemoryKeyStore();
+    const k2 = await DPoPKey.loadOrCreate(mem, { alg: 'ML-DSA-87-Ed448' });
+    assert.equal((await DPoPKey.loadOrCreate(mem, { alg: 'ML-DSA-87-Ed448' })).thumbprint, k2.thumbprint);
+  });
+});
+
+describe('encrypted ID tokens and UserInfo (nested JWT: signed, then encrypted)', () => {
+  const signInWith = async (provider, extra) => {
+    const client = await OIDCClient.discover({ issuer: provider.issuer, clientId: provider.clientId, redirectUri: REDIRECT, fetch: provider.fetch, transactionStore: memoryStore(), ...extra });
+    const { url } = await client.createAuthorizationRequest();
+    return { client, tokens: await client.callback(provider.authorize(url, 'alice')) };
+  };
+
+  for (const alg of ['RSA-OAEP-256', 'ECDH-ES', 'ECDH-ES+A256KW', 'ML-KEM-768', 'ML-KEM-1024+A256KW']) {
+    it(`decrypts, then verifies, an ID token and a UserInfo response encrypted with ${alg}`, async () => {
+      const { privateJwk, publicJwk } = await generateEncryptionKey(alg);
+      const provider = await createStubProvider({ encryptTo: { jwk: publicJwk, alg, enc: 'A256GCM' } });
+      const { client, tokens } = await signInWith(provider, { decryptionKeys: [privateJwk] });
+      assert.equal(tokens.id_token.split('.').length, 5);
+      assert.equal(tokens.claims.sub, 'alice');
+      assert.equal((await client.userinfo(tokens)).email, 'alice@example.com');
+      assert.equal(JSON.stringify(client.config).includes(privateJwk.d ?? privateJwk.priv), false);
+    });
+  }
+
+  it('refuses an encrypted ID token without decryption keys, with the wrong key, or unsigned inside', async () => {
+    const { privateJwk, publicJwk } = await generateEncryptionKey('ML-KEM-768');
+    const other = (await generateEncryptionKey('ML-KEM-768')).privateJwk;
+    const provider = await createStubProvider({ encryptTo: { jwk: publicJwk, alg: 'ML-KEM-768', enc: 'A256GCM' } });
+    await assert.rejects(signInWith(provider, {}), (e) => e.code === 'invalid_id_token' && /no decryptionKeys/.test(e.message));
+    await assert.rejects(signInWith(provider, { decryptionKeys: [{ ...other, kid: publicJwk.kid }] }), (e) => e.message === JWE_DECRYPT_FAILED);
+    const unsigned = await createStubProvider({ encryptTo: { jwk: publicJwk, alg: 'ML-KEM-768', enc: 'A256GCM', inner: JSON.stringify({ iss: 'https://op.test', sub: 'alice', aud: 'spa' }) } });
+    await assert.rejects(signInWith(unsigned, { decryptionKeys: [privateJwk] }), (e) => e.code === 'invalid_id_token' && /not signed inside/.test(e.message));
+    const none = `${Buffer.from('{"alg":"none"}').toString('base64url')}.${Buffer.from('{"sub":"alice"}').toString('base64url')}.`;
+    const noneProvider = await createStubProvider({ encryptTo: { jwk: publicJwk, alg: 'ML-KEM-768', enc: 'A256GCM', inner: none } });
+    await assert.rejects(signInWith(noneProvider, { decryptionKeys: [privateJwk] }), (e) => /not signed inside/.test(e.message));
+  });
+
+  it('accepts CBC content encryption only with allowCbcJwe', async () => {
+    const { privateJwk, publicJwk } = await generateEncryptionKey('RSA-OAEP-256');
+    const provider = await createStubProvider({ encryptTo: { jwk: publicJwk, alg: 'RSA-OAEP-256', enc: 'A128CBC-HS256' } });
+    await assert.rejects(signInWith(provider, { decryptionKeys: [privateJwk] }), (e) => e.code === 'jwe_not_supported' && /allowCbc/.test(e.message));
+    const { tokens } = await signInWith(provider, { decryptionKeys: [privateJwk], allowCbcJwe: true });
+    assert.equal(tokens.claims.sub, 'alice');
   });
 });
