@@ -1,6 +1,7 @@
 import { createRemoteJWKSet, customFetch, decodeProtectedHeader, errors as joseErrors } from 'jose';
 import { ASYMMETRIC_JWS_ALGS, SUPPORTED_ID_TOKEN_ALGS } from './algs.js';
 import { verifyJwt } from './jws.js';
+import { decryptCompactJwe, isCompactJwe } from './jwe.js';
 import { discoverOpenIdProvider, validateOpenIdProviderMetadata } from './discovery.js';
 import { DPOP_ALGS, DPoPKey, DPoPNonceCache, MemoryKeyStore, wantsDpopNonce } from './dpop.js';
 import { OAuthError, OIDCClientError, ValidationError } from './errors.js';
@@ -54,6 +55,13 @@ const ENDPOINTS = ['issuer', 'authorization_endpoint', 'token_endpoint', 'jwks_u
  *           DPoP (RFC 9449). `true` generates a non-extractable key kept in memory; pass `keyStore`
  *           (e.g. `new IndexedDBKeyStore()`) to keep it across page loads.
  * @property {string} [userinfoSignedResponseAlg] The only `alg` a signed UserInfo response may use. Default: any asymmetric algorithm.
+ * @property {Record<string, any>[]} [decryptionKeys] This client's private encryption JWKs (`generateEncryptionKey`).
+ *           With them, an encrypted (nested) ID token or UserInfo response is decrypted and its inner JWS then
+ *           verified; an unsigned inner token is refused. Without them, an encrypted token is refused.
+ *           Register the public halves (`publicEncryptionJwk`) in the client's `jwks`.
+ * @property {string[]} [jweAlgorithms] The JWE `alg` values to accept. Default: every one in `SUPPORTED_JWE_ALGS`.
+ * @property {boolean} [allowCbcJwe] Also accept A128CBC-HS256, A192CBC-HS384 and A256CBC-HS512 content
+ *           encryption (default false: AES-GCM only).
  * @property {boolean} [requireDpop]  With DPoP enabled, refuse a token response whose token_type is Bearer
  *           (RFC 9449 §5: the AS may fall back, but this client asked for bound tokens). Default: true when
  *           `dpop` is set. A refresh of DPoP-bound tokens never accepts Bearer, whatever this says.
@@ -96,6 +104,7 @@ export class OIDCClient extends Emitter {
     if (!config?.issuer && !config?.metadata?.issuer) throw new TypeError('issuer or metadata is required');
     if (!config.clientId) throw new TypeError('clientId is required');
     if (config.signals !== undefined && typeof config.signals !== 'boolean') throw new TypeError('signals must be true or false');
+    if (config.decryptionKeys !== undefined && !Array.isArray(config.decryptionKeys)) throw new TypeError('decryptionKeys must be an array of private JWKs');
     for (const secretOption of ['clientSecret', 'privateJwk', 'tokenEndpointAuthMethod']) {
       if (config[secretOption] !== undefined && !(secretOption === 'tokenEndpointAuthMethod' && config[secretOption] === 'none')) {
         throw new TypeError(`${secretOption} is not supported: this client is a public client (token_endpoint_auth_method "none")`);
@@ -113,6 +122,7 @@ export class OIDCClient extends Emitter {
       requireAuthTime: false,
       allowInsecureRequests: false,
       ...config,
+      decryptionKeys: config.decryptionKeys ? [...config.decryptionKeys] : [],
       requireDpop: config.requireDpop ?? !!config.dpop,
       issuer: config.issuer ?? config.metadata.issuer,
       signals: config.signals ?? true,
@@ -177,7 +187,7 @@ export class OIDCClient extends Emitter {
   get clientId() { return this.#config.clientId; }
   /** The effective settings, for display. */
   get config() {
-    const { metadata, transactionStore, dpop, fetch: _f, ...rest } = this.#config;
+    const { metadata, transactionStore, dpop, fetch: _f, decryptionKeys: _k, ...rest } = this.#config;
     return { ...rest, tokenEndpointAuthMethod: 'none', dpop: !!this.dpopKey, par: this.#usePar };
   }
   /** Which security features are active, for display and audit. */
@@ -240,7 +250,17 @@ export class OIDCClient extends Emitter {
     if (c.dpop) {
       const opts = typeof c.dpop === 'object' ? c.dpop : {};
       const offered = m.dpop_signing_alg_values_supported;
-      const alg = opts.alg ?? (Array.isArray(offered) ? DPOP_ALGS.find((a) => offered.includes(a)) : 'ES256');
+      const named = opts.key?.alg ?? opts.alg;
+      // A named algorithm (or a given key's) must be one this library creates and one the provider lists.
+      if (named !== undefined && !DPOP_ALGS.includes(named)) {
+        throw new ValidationError(named === 'Ed448'
+          ? 'EdDSA with Ed448 is not offered for DPoP: iya-sts refuses it until rcbj/iya-sts#2708'
+          : `dpop.alg ${named} is not a DPoP algorithm this library creates (${DPOP_ALGS.join(', ')})`, { code: 'dpop_not_supported' });
+      }
+      if (named !== undefined && Array.isArray(offered) && !offered.includes(named)) {
+        throw new ValidationError(`The OP does not accept DPoP proofs signed ${named} (dpop_signing_alg_values_supported: ${offered.join(', ')})`, { code: 'dpop_not_supported' });
+      }
+      const alg = named ?? (Array.isArray(offered) ? DPOP_ALGS.find((a) => offered.includes(a)) : 'ES256');
       if (!alg) throw new ValidationError(`The OP accepts no DPoP algorithm this library creates (${DPOP_ALGS.join(', ')})`, { code: 'dpop_not_supported' });
       this.dpopKey = opts.key ?? await DPoPKey.loadOrCreate(opts.keyStore ?? new MemoryKeyStore(), { alg });
     }
@@ -590,7 +610,7 @@ export class OIDCClient extends Emitter {
     }
     let claims;
     if ((res.headers.get('content-type') ?? '').includes('application/jwt')) {
-      const jwt = await res.text();
+      const jwt = await this.#unwrapNested(await res.text(), 'the UserInfo response', 'invalid_userinfo');
       ({ payload: claims } = await verifyJwt(jwt, this.#jwks, {
         algorithms: this.#config.userinfoSignedResponseAlg ? [this.#config.userinfoSignedResponseAlg] : ASYMMETRIC_JWS_ALGS,
         issuer: this.metadata.issuer,
@@ -678,6 +698,42 @@ export class OIDCClient extends Emitter {
     return { context: held.context };
   }
 
+  /**
+   * A compact JWE (five segments) is decrypted with `decryptionKeys`; what it holds must be a compact
+   * JWS (OIDC Core §10.2: sign, then encrypt), which the caller then verifies. Anything else passes through.
+   * @param {string} token
+   * @param {string} what
+   * @param {string} code
+   */
+  async #unwrapNested(token, what, code) {
+    if (!isCompactJwe(token)) return token;
+    const c = this.#config;
+    if (!c.decryptionKeys.length) throw new ValidationError(`${what} is encrypted, and this client has no decryptionKeys`, { code });
+    let plaintext;
+    try {
+      ({ plaintext } = await decryptCompactJwe(token, c.decryptionKeys, { what, algorithms: c.jweAlgorithms, allowCbc: c.allowCbcJwe === true }));
+    } catch (err) {
+      throw new ValidationError(err.message, { code: err.code ?? code, cause: err });
+    }
+    let inner;
+    try {
+      inner = new TextDecoder('utf-8', { fatal: true }).decode(plaintext).trim();
+    } catch {
+      inner = '';
+    }
+    const parts = inner.split('.');
+    let alg;
+    try {
+      alg = parts.length === 3 ? decodeProtectedHeader(inner).alg : undefined;
+    } catch {
+      alg = undefined;
+    }
+    if (parts.length !== 3 || typeof alg !== 'string' || alg === 'none' || !parts[2]) {
+      throw new ValidationError(`${what} is encrypted but not signed inside; this client accepts only a signed, then encrypted token`, { code });
+    }
+    return inner;
+  }
+
   // ---------------------------------------------------------------------------
   // ID Token validation (OIDC Core §3.1.3.7, §12.2; RFC 8725)
   // ---------------------------------------------------------------------------
@@ -691,6 +747,7 @@ export class OIDCClient extends Emitter {
     this.#requireMetadata();
     const c = this.#config;
     const expectedAlg = c.idTokenSignedResponseAlg;
+    idToken = await this.#unwrapNested(idToken, 'the ID token', 'invalid_id_token');
 
     let header;
     try {

@@ -1,8 +1,17 @@
 import { calculateJwkThumbprint, exportJWK, generateKeyPair, importJWK, SignJWT } from 'jose';
+import { BYTE_KEY_ALGS, SIGNING_ALGS, byteKey, jwkThumbprint, signCompact } from './signer.js';
 import { base64url, digest } from './util.js';
 
-/** DPoP proof algorithms this library can create, in preference order. */
-export const DPOP_ALGS = Object.freeze(['ES256', 'ES384', 'PS256', 'RS256']);
+/** @param {string} s */
+const base64urlDecode = (s) => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));
+
+/**
+ * DPoP proof algorithms this library can create, in preference order: the WebCrypto ones first (their
+ * private key can be non-extractable), then ES256K and the post-quantum and composite algorithms, whose
+ * key is held as bytes in the page and is always extractable. EdDSA is Ed25519; Ed448 is not offered
+ * until rcbj/iya-sts#2708.
+ */
+export const DPOP_ALGS = SIGNING_ALGS;
 
 /**
  * Where a DPoP key pair is kept between page loads. `extractable: true` says the store can only hold an
@@ -15,22 +24,39 @@ export const DPOP_ALGS = Object.freeze(['ES256', 'ES384', 'PS256', 'RS256']);
  */
 
 /**
+ * A WebCrypto key pair, or, for an algorithm WebCrypto lacks, the secret key bytes.
  * @typedef {object} StoredKey
  * @property {string} alg
- * @property {CryptoKeyPair} keyPair
+ * @property {CryptoKeyPair} [keyPair]
+ * @property {Uint8Array} [secret]
  */
 
 /**
  * A DPoP key pair (RFC 9449) and the proofs made with it.
  *
- * The private key is generated NON-EXTRACTABLE: script running in the page (including injected script)
- * can ask it to sign while the page is open, but can never read it out, so a stolen access or refresh
- * token is useless anywhere else. Keep the same key for the lifetime of the tokens it binds.
- * `IndexedDBKeyStore` keeps that non-extractable key across page loads. `WebStorageKeyStore`
- * keeps an extractable copy in sessionStorage for this tab, which is what Web Storage can hold.
+ * A WebCrypto key (ES*, PS*, RS*, EdDSA with Ed25519) is generated NON-EXTRACTABLE unless its store
+ * needs otherwise: script running in the page (including injected script) can ask it to sign while the
+ * page is open, but can never read it out, so a stolen access or refresh token is useless anywhere else.
+ * `IndexedDBKeyStore` keeps that non-extractable key across page loads. `WebStorageKeyStore` keeps an
+ * EXTRACTABLE copy in sessionStorage for this tab (Web Storage holds strings), so script in the page
+ * can read it. An ES256K, ML-DSA, SLH-DSA or composite key is held as bytes (WebCrypto has none of
+ * these) and is ALWAYS extractable, whatever the store. `extractable` says which a key is. Keep the
+ * same key for the lifetime of the tokens it binds.
  */
 export class DPoPKey {
   #privateKey;
+  /** @type {Uint8Array|undefined} */
+  #secret;
+  /**
+   * Whether script in the page can read the private key: true for a key generated extractable (Web
+   * Storage) and for every ES256K, ML-DSA, SLH-DSA and composite key (held as bytes, not by WebCrypto).
+   * @type {boolean}
+   */
+  extractable = false;
+  /** The secret key bytes of a byte-held key (ES256K, ML-DSA, SLH-DSA, composites), for a KeyStore. @type {Uint8Array|undefined} */
+  secret;
+  /** The WebCrypto key pair, for a KeyStore. @type {CryptoKeyPair|undefined} */
+  keyPair;
   /** @type {Record<string, any>} */
   publicJwk;
   /** @type {string} */
@@ -53,17 +79,34 @@ export class DPoPKey {
   }
 
   /**
-   * Builds a key from a CryptoKeyPair, generating a new pair if none is given.
-   * Generated keys are non-extractable unless `extractable` is set, which sessionStorage requires.
-   * @param {{ alg?: string, keyPair?: CryptoKeyPair, extractable?: boolean }} [opts]
+   * Builds a key from a CryptoKeyPair (or, for ES256K, ML-DSA, SLH-DSA and the composites, from its
+   * secret key bytes), generating a new one if none is given. Generated WebCrypto keys are
+   * non-extractable unless `extractable` is set, which sessionStorage requires; byte-held keys are
+   * always extractable.
+   * @param {{ alg?: string, keyPair?: CryptoKeyPair, secret?: Uint8Array, extractable?: boolean }} [opts]
    */
-  static async create({ alg = 'ES256', keyPair, extractable = false } = {}) {
-    const pair = keyPair ?? await generateKeyPair(alg, { extractable });
+  static async create({ alg = 'ES256', keyPair, secret, extractable = false } = {}) {
+    if (!DPOP_ALGS.includes(alg)) {
+      throw new TypeError(alg === 'Ed448' || alg === 'EdDSA-Ed448'
+        ? 'EdDSA with Ed448 is not offered for DPoP: iya-sts refuses it until rcbj/iya-sts#2708'
+        : `${alg} is not a DPoP algorithm this library creates (${DPOP_ALGS.join(', ')})`);
+    }
+    if (BYTE_KEY_ALGS.includes(alg)) {
+      const held = await byteKey(alg, secret);
+      const key = new DPoPKey(alg, undefined, held.publicJwk, await jwkThumbprint(held.publicJwk));
+      key.#secret = held.secret;
+      key.extractable = true;
+      key.secret = held.secret;
+      return key;
+    }
+    // RSA-3072: iya-sts in product mode refuses a peer RSA key under 3072 bits (keys.peerRsaMinBits).
+    const pair = keyPair ?? await generateKeyPair(alg, { extractable, ...(/^(RS|PS)/.test(alg) ? { modulusLength: 3072 } : {}) });
     const { kty, crv, x, y, n, e } = await exportJWK(pair.publicKey);
     const publicJwk = Object.fromEntries(Object.entries({ kty, crv, x, y, n, e }).filter(([, v]) => v !== undefined));
     const thumbprint = await calculateJwkThumbprint(publicJwk, 'sha256');
     const key = new DPoPKey(alg, pair.privateKey, publicJwk, thumbprint);
     key.keyPair = pair;
+    key.extractable = pair.privateKey.extractable === true;
     return key;
   }
 
@@ -74,9 +117,10 @@ export class DPoPKey {
    */
   static async loadOrCreate(store, { alg = 'ES256' } = {}) {
     const held = await store.get();
-    if (held?.keyPair && held.alg === alg) return DPoPKey.create({ alg, keyPair: held.keyPair });
+    if (held?.alg === alg && held.keyPair) return DPoPKey.create({ alg, keyPair: held.keyPair });
+    if (held?.alg === alg && held.secret) return DPoPKey.create({ alg, secret: held.secret });
     const key = await DPoPKey.create({ alg, extractable: store.extractable === true });
-    await store.set({ alg, keyPair: key.keyPair });
+    await store.set(key.secret ? { alg, secret: key.secret } : { alg, keyPair: key.keyPair });
     return key;
   }
 
@@ -88,6 +132,9 @@ export class DPoPKey {
     const claims = { htm: method.toUpperCase(), htu: htuOf(url), jti: crypto.randomUUID() };
     if (nonce) claims.nonce = nonce;
     if (accessToken) claims.ath = base64url(await digest(accessToken, 'SHA-256'));
+    if (this.#secret) {
+      return signCompact({ typ: 'dpop+jwt', alg: this.alg, jwk: this.publicJwk }, { ...claims, iat: Math.floor(Date.now() / 1000) }, this.alg, this.#secret);
+    }
     return new SignJWT(claims)
       .setProtectedHeader({ typ: 'dpop+jwt', alg: this.alg, jwk: this.publicJwk })
       .setIssuedAt()
@@ -211,6 +258,7 @@ export class WebStorageKeyStore {
     const raw = this.#storage.getItem(this.#key);
     if (!raw) return undefined;
     const saved = JSON.parse(raw);
+    if (saved?.alg && typeof saved.secret === 'string') return { alg: saved.alg, secret: base64urlDecode(saved.secret) };
     if (!saved?.alg || !saved.privateJwk || !saved.publicJwk) return undefined;
     const [privateKey, publicKey] = await Promise.all([
       importJWK(saved.privateJwk, saved.alg, { extractable: true }),
@@ -222,6 +270,10 @@ export class WebStorageKeyStore {
 
   /** @param {StoredKey} value @returns {Promise<void>} */
   async set(value) {
+    if (value?.secret) {
+      this.#storage.setItem(this.#key, JSON.stringify({ alg: value.alg, secret: base64url(value.secret) }));
+      return;
+    }
     const privateKey = value?.keyPair?.privateKey;
     if (!privateKey?.extractable) {
       throw new TypeError('WebStorageKeyStore can only store an extractable private key');

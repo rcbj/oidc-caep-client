@@ -5,6 +5,7 @@ export { TokenManager } from './token-manager.js';
 export { AccountManager, accountKey, INTERACTION_REQUIRED, needsInteraction } from './accounts.js';
 export { TokenSet } from './token-set.js';
 export { IndexedDBTokenStore, MemoryTokenStore, WebStorageTokenStore, TransactionStore } from './stores.js';
+export { checkEncryptionKey, decryptCompactJwe, generateEncryptionKey, isCompactJwe, JWE_DECRYPT_FAILED, PQ_JWE_ALGS, publicEncryptionJwk, SUPPORTED_JWE_ALGS, SUPPORTED_JWE_ENCS, UNSUPPORTED_HPKE_ALGS } from './jwe.js';
 export { DPoPKey, DPoPNonceCache, IndexedDBKeyStore, MemoryKeyStore, WebStorageKeyStore, DPOP_ALGS, htuOf } from './dpop.js';
 export { discoverOpenIdProvider, discoverSSFTransmitter, oidcDiscoveryUrl, validateOpenIdProviderMetadata, clearDiscoveryCache } from './discovery.js';
 export { generateCodeVerifier, codeChallengeS256, randomToken } from './pkce.js';
