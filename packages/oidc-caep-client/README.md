@@ -6,7 +6,7 @@ An OpenID Connect client library for **browser apps**, usable from JavaScript an
 - caching tokens and refreshing them before they expire;
 - subscribing to **CAEP** events through the OpenID Shared Signals Framework, with **one handler per CAEP event**.
 
-It uses Web APIs only (`fetch`, WebCrypto, `URL`, Web Storage, IndexedDB), so it runs in browsers and in Node.js 24.22.1 or later (the release that fixes HTTP2Shell, CVE-2026-111497). Its only dependency is [`jose`](https://github.com/panva/jose).
+It uses Web APIs only (`fetch`, WebCrypto, `URL`, Web Storage, IndexedDB), so it runs in browsers and in Node.js 24.22.1 or later (the release that fixes HTTP2Shell, CVE-2026-111497). Its dependencies are [`jose`](https://github.com/panva/jose) and, for the signature algorithms WebCrypto lacks, the audited pure-JavaScript [`@noble/post-quantum`](https://github.com/paulmillr/noble-post-quantum), [`@noble/curves`](https://github.com/paulmillr/noble-curves) and [`@noble/hashes`](https://github.com/paulmillr/noble-hashes) (all MIT).
 
 **New to the library?** [Building a browser single-page app](docs/spa-guide.md) walks through it step by step: setting up the identity provider, serving the page, sign-in, storage, calling APIs, CAEP events and sign-out. This README is the reference.
 
@@ -46,13 +46,17 @@ The exported types include `OIDCClientConfig`, `SSFReceiverConfig`, `SecurityEve
 **Loading it in the browser.**
 
 - **With a bundler** (Vite, webpack, esbuild, Rollup): `import { OIDCClient } from 'oidc-caep-client'`. It's plain ES modules, so nothing needs configuring.
-- **Without a bundler:** serve `node_modules/oidc-caep-client/src/` and `jose`'s browser build (`node_modules/jose/dist/webapi/`), and map them in an import map, as the demo does:
+- **Without a bundler:** serve `node_modules/oidc-caep-client/src/`, `jose`'s browser build (`node_modules/jose/dist/webapi/`) and the three `@noble/*` package directories, and map them in an import map, as the demo does:
 
   ```html
-  <script type="importmap">{"imports":{"jose":"/vendor/jose/index.js","oidc-caep-client":"/lib/index.js"}}</script>
+  <script type="importmap">{"imports":{"jose":"/vendor/jose/index.js","oidc-caep-client":"/lib/index.js","@noble/post-quantum/":"/vendor/noble-post-quantum/","@noble/curves/":"/vendor/noble-curves/","@noble/hashes/":"/vendor/noble-hashes/"}}</script>
   ```
 
-The package's one dependency, [`jose`](https://github.com/panva/jose), is installed with it. Under Node.js (tests, server-side tools) it needs Node.js 24.22.1 or later (`engines`).
+Its dependencies, `jose` and the `@noble/*` packages, are installed with it. The `@noble/*` modules are imported only when a token uses an algorithm WebCrypto lacks ([Signature algorithms](../../docs/algorithms.md#signature-algorithms)). Under Node.js (tests, server-side tools) it needs Node.js 24.22.1 or later (`engines`).
+
+## Signature and encryption algorithms
+
+What this library verifies, what it signs, and what it encrypts or decrypts is in [Signature and encryption algorithms](../../docs/algorithms.md).
 
 ## Security features
 
@@ -66,14 +70,14 @@ These follow RFC 9700 (the OAuth 2.0 Security Best Current Practice), OpenID Con
 | **Mix-up defence** | RFC 9207: the `iss` response parameter must match, and is required when the OP advertises it. Transactions are bound to their issuer. |
 | **Authorization response hygiene** | Refuses tokens in the front channel (`access_token`, `id_token` and so on, including in the fragment) and repeated parameters. |
 | **PAR** (RFC 9126) | The authorization request is pushed to the OP, so only `client_id` and `request_uri` pass through the browser. Used automatically when advertised (`par: 'auto'`), and required when the OP sets `require_pushed_authorization_requests`. |
-| **DPoP** (RFC 9449) | Access and refresh tokens are bound to a **non-extractable** WebCrypto key. Script can use the key but never read it, so stolen tokens are useless elsewhere. The authorization code is bound too (`dpop_jkt`). Proofs are sent to the token endpoint, UserInfo, the SSF endpoints and your own APIs (`fetchResource()`). Server nonces are handled (a retry on `use_dpop_nonce`). With DPoP on, a `Bearer` token response is refused (`requireDpop`, default on), and a DPoP-bound grant is never refreshed into a Bearer one. `IndexedDBKeyStore` keeps the key across page loads. |
+| **DPoP** (RFC 9449) | Access and refresh tokens are bound to a key. By default (ES256, or any WebCrypto algorithm the provider lists first) it is a **non-extractable** WebCrypto key: script can use it but never read it, so stolen tokens are useless elsewhere. An `ES256K`, ML-DSA, SLH-DSA or composite key is held as bytes and is extractable (see [Key extractability](../../docs/algorithms.md#signed-by-the-library)). The authorization code is bound too (`dpop_jkt`). Proofs are sent to the token endpoint, UserInfo, the SSF endpoints and your own APIs (`fetchResource()`). Server nonces are handled (a retry on `use_dpop_nonce`). With DPoP on, a `Bearer` token response is refused (`requireDpop`, default on), and a DPoP-bound grant is never refreshed into a Bearer one. `IndexedDBKeyStore` keeps the key across page loads; `WebStorageKeyStore` can hold only an extractable key. The algorithms are under [Signed by the library](../../docs/algorithms.md#signed-by-the-library). |
 | **ID token validation** | Covers everything in OIDC Core §3.1.3.7: signature against the JWKS with the expected `alg` only, `iss`, `aud`, `azp`, `exp`, `iat` (no older than `maxIdTokenAgeSec`), `nonce`, `at_hash`, `max_age`/`auth_time`, and the refresh rules in §12.2. It also refuses other JWT types presented as ID tokens (`typ` `at+jwt`, `logout+jwt` and so on), unknown `crit` headers, and an `acr` outside the requested `acr_values` (`enforceAcr`). |
 | **TLS** | Every OP endpoint, every SSF transmitter URL (including the JWKS and the stream's poll endpoint), the registration endpoint and `registration_client_uri`, the redirect URI and every post-logout redirect URI must use `https`. Loopback `http` is allowed for local development. |
 | **Audience-restricted tokens** | RFC 8707 resource indicators (`resource`) on the authorization, token and refresh requests. |
 | **Refresh tokens** | Rotation is handled. Concurrent refreshes are merged into one request, so rotation stays safe. With DPoP, refresh tokens are sender-constrained, as RFC 9700 §2.2.2 recommends for public clients. A refreshed ID token must keep the original `iss`, `sub`, `aud` and `azp` (OIDC Core §12.2). A deletion waits for a refresh in flight, so revoked tokens are never written back. |
 | **Logout** | RP-Initiated Logout with its own single-use, expiring `state`, validated on return (`validateEndSessionCallback()`). `TokenManager.delete(key, { revoke: true })` and `AccountManager.signOut()` revoke the tokens (RFC 7009); `createEndSessionRequest()` alone does not. |
 | **Token storage** | A token set's `claims` come only from a validated ID token; a stored record without them is never filled in by decoding the ID token. `TokenManager`: memory by default (`MemoryTokenStore`). `AccountManager`: IndexedDB by default only when DPoP is on, otherwise memory; a persistent store without DPoP logs a warning. The response cannot set the token set's prototype, methods, `claims` or expiry. |
-| **UserInfo** | The response `sub` must equal the ID token's: `expectedSub`, or by default the TokenSet's ID token `sub` (OIDC Core §5.3.2). A signed UserInfo response is verified with an asymmetric algorithm (`userinfoSignedResponseAlg` pins one). |
+| **UserInfo** | The response `sub` must equal the ID token's: `expectedSub`, or by default the TokenSet's ID token `sub` (OIDC Core §5.3.2). A signed UserInfo response is verified with one of the [signature algorithms](../../docs/algorithms.md#signature-algorithms) (`userinfoSignedResponseAlg` pins one). |
 
 **Not included:**
 
@@ -240,7 +244,7 @@ Every handler receives `{ type, name, payload, subject, eventTimestamp, initiati
 
 **SET validation.** Every SET must meet all of the following, or it is rejected:
 
-- It is a compact JWS with `typ` `secevent+jwt`, signed with an asymmetric algorithm.
+- It is a compact JWS with `typ` `secevent+jwt`, signed with one of the [signature algorithms](../../docs/algorithms.md#signature-algorithms).
 - Its signature verifies against the transmitter's JWKS.
 - `iss` matches the transmitter.
 - `aud` matches the stream's `aud` (or the `audience` option). If neither exists, the check fails closed.
@@ -284,7 +288,10 @@ These are the `OIDCClient` config options:
 | `resource` | — |
 | `idTokenSignedResponseAlg` | `RS256` |
 | `par` | `'auto'` |
-| `dpop` | `false`; `true` or `{ keyStore, alg }` |
+| `dpop` | `false`; `true` or `{ keyStore, alg, key }` (`alg` must be in `DPOP_ALGS` and in the provider's `dpop_signing_alg_values_supported`) |
+| `decryptionKeys` | none: an encrypted ID token or UserInfo response is refused. Private JWKs from `generateEncryptionKey` ([Encryption algorithms](../../docs/algorithms.md#encryption-algorithms)) |
+| `jweAlgorithms` | every one in `SUPPORTED_JWE_ALGS` |
+| `allowCbcJwe` | `false` (AES-GCM only) |
 | `transactionStore` | sessionStorage |
 | `transactionTtlSec` | 600 |
 | `maxIdTokenAgeSec` | 600 |
@@ -310,7 +317,7 @@ These are the `OIDCClient` config options:
 - Events: `added`, `updated`, `activated`, `refreshed`, `signed-out`, `ended`, `forgotten`, `activation_error`, `change`
 - Also exported: `needsInteraction(err)`, `INTERACTION_REQUIRED`, `accountKey(iss, sub)`
 
-**Stores:** `MemoryTokenStore` (default), `WebStorageTokenStore`, `IndexedDBTokenStore` (shared by the tabs), `TransactionStore`, `IndexedDBKeyStore` (non-extractable DPoP key), `WebStorageKeyStore` (extractable DPoP key in sessionStorage) and `MemoryKeyStore`.
+**Stores:** `MemoryTokenStore` (default), `WebStorageTokenStore`, `IndexedDBTokenStore` (shared by the tabs), `TransactionStore`, `IndexedDBKeyStore` (non-extractable WebCrypto DPoP key), `WebStorageKeyStore` (extractable DPoP key in sessionStorage) and `MemoryKeyStore`.
 
 ## Tests
 

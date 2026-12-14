@@ -1,5 +1,6 @@
-import { createRemoteJWKSet, customFetch, decodeProtectedHeader, errors as joseErrors, jwtVerify } from 'jose';
+import { createRemoteJWKSet, customFetch, decodeProtectedHeader, errors as joseErrors } from 'jose';
 import { ASYMMETRIC_JWS_ALGS } from '../algs.js';
+import { verifyJwt } from '../jws.js';
 import { discoverSSFTransmitter } from '../discovery.js';
 import { OAuthError, SETValidationError, SSFError } from '../errors.js';
 import { httpRequest, readJson } from '../http.js';
@@ -578,7 +579,7 @@ export class SSFReceiver {
     }
     let claims;
     try {
-      ({ payload: claims } = await jwtVerify(token, this.#jwks, {
+      ({ payload: claims } = await verifyJwt(token, this.#jwks, {
         // An age limit only when one is configured (see maxSetAgeSec); the future is checked below either way.
         ...(c.maxSetAgeSec > 0 ? { maxTokenAge: c.maxSetAgeSec } : {}),
         algorithms: ASYMMETRIC_JWS_ALGS,

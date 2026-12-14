@@ -6,7 +6,8 @@
 #
 #   test    `docker build --target test .`: node:test against the strict in-memory OP and SSF
 #           transmitter, `npm run test:types`, and the check that the committed package.json
-#           versions follow VERSION. The image is Node 26.13.1. Engines still allow 24.22.1.
+#           versions follow VERSION. The image is Node 26.13.1.
+#   floor   the same suite in node:24.22.1-alpine, the oldest Node.js the engines field allows.
 #   demo    builds the image from the repo-root Dockerfile, starts it, waits for its health check,
 #           and requests the pages and modules the SPA loads. It also checks the security headers
 #           (the CSP and its import-map hash, Referrer-Policy, framing), so a change that breaks
@@ -40,6 +41,18 @@ jobs:
 
       - name: Unit suite
         run: docker build --target test .
+
+  floor:
+    name: Library tests on Node 24.22.1 (the engines floor)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+      - name: Unit suite on the oldest Node.js the engines field allows
+        # The same test stage, its node:*-alpine base swapped for node:24.22.1-alpine, so the floor
+        # stays proven. 24.22.1 is the HTTP2Shell fix (CVE-2026-111497); it is above 24.8.0, the
+        # oldest Node.js 24 whose node:crypto has every signature algorithm the suite exercises.
+        run: sed -E 's/^FROM node:[0-9.]+-alpine/FROM node:24.22.1-alpine/' Dockerfile | docker build --target test -f - .
 
   demo:
     name: Demo container
@@ -107,7 +120,7 @@ jobs:
 
           # The configuration file and the modules the import map names.
           curl -sf "${BASE}/oidc.json" | jq -e '.metadataUrl and .client_id and .scopes' >/dev/null || fail "/oidc.json is incomplete"
-          for path in /lib/index.js /lib/caep/ssf-receiver.js /vendor/jose/index.js /app.js /styles.css; do
+          for path in /lib/index.js /lib/caep/ssf-receiver.js /lib/jws.js /vendor/jose/index.js /vendor/noble-post-quantum/ml-dsa.js /vendor/noble-curves/ed448.js /vendor/noble-hashes/sha3.js /app.js /styles.css; do
             code="$(curl -s -o /dev/null -w '%{http_code}' "${BASE}${path}")"
             [ "$code" = 200 ] || fail "GET ${path} answered ${code}"
           done

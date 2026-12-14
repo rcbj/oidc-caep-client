@@ -17,6 +17,10 @@ npm install oidc-caep-client
 
 See [Installing](https://rcbj.github.io/oidc-caep-client/reference.html#installing) for version ranges and loading it in the browser, and the [SPA guide](https://rcbj.github.io/oidc-caep-client/spa-guide.html) to build an app with it.
 
+## Signature and encryption algorithms
+
+What this library verifies, what it signs, and what it encrypts or decrypts is in [Signature and encryption algorithms](docs/algorithms.md).
+
 ## Run the demo
 
 ```sh
