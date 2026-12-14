@@ -9,6 +9,11 @@ An OpenID Connect client for browser single-page apps, written in JavaScript wit
 | [`packages/oidc-caep-client`](packages/oidc-caep-client) | The library, published to npm as [`oidc-caep-client`](https://www.npmjs.com/package/oidc-caep-client). |
 | [`demo`](demo) | A demo single-page app, run in one container. |
 
+
+## Signature and encryption algorithms
+
+What this library verifies, what it signs, and what it encrypts or decrypts is in [Signature and encryption algorithms](docs/algorithms.md).
+
 ## Install
 
 ```sh

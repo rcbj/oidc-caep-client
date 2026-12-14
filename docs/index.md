@@ -13,6 +13,11 @@ An OpenID Connect client library for **browser single-page apps**. It runs entir
 
 It uses Web APIs only and depends on nothing but [`jose`](https://github.com/panva/jose).
 
+
+## Signature and encryption algorithms
+
+What this library verifies, what it signs, and what it encrypts or decrypts is in [Signature and encryption algorithms](algorithms.md).
+
 ## Install
 
 ```sh
