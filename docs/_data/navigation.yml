@@ -6,6 +6,7 @@
 - section: Start here
   items:
     - { title: Overview, url: / }
+    - { title: Signature and encryption algorithms, url: /algorithms.html }
     - { title: Building a browser SPA, url: /spa-guide.html }
     - { title: API reference, url: /reference.html }
     - { title: TypeScript API (TypeDoc), url: /api/ }
