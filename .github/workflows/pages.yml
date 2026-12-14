@@ -85,12 +85,14 @@ jobs:
           {
             printf -- '---\ntitle: Building a browser single-page app\n---\n\n'
             sed -e 's#](\.\./README\.md#](reference.md#g' \
+                -e 's#](\.\./\.\./\.\./docs/algorithms\.md#](algorithms.md#g' \
                 -e "s#](\.\./\.\./\.\./#](${BLOB}/#g" \
                 packages/oidc-caep-client/docs/spa-guide.md
           } > _site_src/spa-guide.md
           {
             printf -- '---\ntitle: API reference\n---\n\n'
             sed -e 's#](docs/spa-guide\.md#](spa-guide.md#g' \
+                -e 's#](\.\./\.\./docs/algorithms\.md#](algorithms.md#g' \
                 -e "s#](LICENSE)#](${BLOB}/packages/oidc-caep-client/LICENSE)#g" \
                 packages/oidc-caep-client/README.md
           } > _site_src/reference.md
@@ -112,7 +114,7 @@ jobs:
       # jekyll-build-pages succeeds on missing pages too, and the symptom is a blank or partial site.
       - name: Check the site
         run: |
-          for page in index.html spa-guide.html reference.html; do
+          for page in index.html algorithms.html spa-guide.html reference.html; do
             if [ ! -f "_site/$page" ]; then
               echo "_site/$page is missing." >&2
               ls -la _site || true
