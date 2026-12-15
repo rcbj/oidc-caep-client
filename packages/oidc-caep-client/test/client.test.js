@@ -1413,6 +1413,98 @@ describe('SSF / CAEP receiver (poll)', () => {
     assert.equal((await r.updateStatus('paused')).status, 'paused');
     await r.stop();
   });
+
+  /** The stub's fetch, with the poll endpoint answering `status` while `answer.status` is set. */
+  function pollAnswering(answer) {
+    const counts = { polls: 0 };
+    const fetch = (input, init) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url.includes('/ssf/poll')) {
+        counts.polls += 1;
+        if (answer.status) {
+          return Promise.resolve(new Response(JSON.stringify({ error: 'invalid_token', error_description: 'token unknown, revoked or expired' }),
+            { status: answer.status, headers: { 'content-type': 'application/json' } }));
+        }
+      }
+      return op.fetch(input, init);
+    };
+    return { fetch, counts };
+  }
+
+  it('stops polling on a 401 from the transmitter and tells the application, once; resume() polls again with a new token', async () => {
+    const answer = { status: 0 };
+    const { fetch, counts } = pollAnswering(answer);
+    const r = await receiver({ fetch, pollIntervalMs: 20 });
+    const refusals = [];
+    const errors = [];
+    r.onUnauthorized((err, ctx) => refusals.push({ status: err.status, ...ctx }));
+    r.onError((err, ctx) => errors.push(ctx));
+    await r.start();
+    await waitFor(() => counts.polls >= 2, 'polling');
+    answer.status = 401;
+    await waitFor(() => refusals.length === 1, 'the 401 reported');
+    assert.equal(r.polling, false);
+    assert.deepEqual(refusals[0], { status: 401, consecutive: 1 });
+    assert.ok(errors.some((c) => c.phase === 'poll' && c.unauthorized === true));
+    // No loop: the refused token is never sent again by itself.
+    const after = counts.polls;
+    await new Promise((res) => setTimeout(res, 200));
+    assert.equal(counts.polls, after);
+    assert.equal(refusals.length, 1);
+
+    // A new token accepted: resume() polls at once, and a queued SET is delivered.
+    answer.status = 0;
+    const got = [];
+    r.onEvent(CAEP.CREDENTIAL_CHANGE, (e) => got.push(e.name));
+    stream(r).queue.set('j-after-401', await op.makeSet(stream(r), CAEP.CREDENTIAL_CHANGE, {}, Subject.opaque('x')));
+    r.resume();
+    assert.equal(r.polling, true);
+    await waitFor(() => got.length === 1, 'a poll that succeeds after resume()');
+
+    // A success resets the count; a new token refused straight after a resume() counts 2.
+    answer.status = 401;
+    await waitFor(() => refusals.length === 2, 'the second 401');
+    assert.equal(refusals[1].consecutive, 1);
+    r.resume();
+    await waitFor(() => refusals.length === 3, 'the 401 after resume()');
+    assert.equal(refusals[2].consecutive, 2);
+    assert.equal(r.polling, false);
+    await r.stop();
+  });
+
+  it('takes handlers.unauthorized from the configuration', async () => {
+    const answer = { status: 401 };
+    const { fetch } = pollAnswering(answer);
+    const seen = [];
+    const r = await receiver({ fetch, pollIntervalMs: 20, handlers: { unauthorized: (err) => seen.push(err.status), error: () => {} } });
+    await r.start();
+    await waitFor(() => seen.length === 1, 'handlers.unauthorized');
+    assert.deepEqual(seen, [401]);
+    await r.stop();
+  });
+
+  it('backs off after a failed poll, doubling up to maxPollBackoffMs, and goes back to the interval after a success', async () => {
+    const answer = { status: 503 };
+    const { fetch, counts } = pollAnswering(answer);
+    const r = await receiver({ fetch, pollIntervalMs: 10, maxPollBackoffMs: 80 });
+    const waits = [];
+    const refusals = [];
+    r.onError((err, ctx) => { if (ctx.phase === 'poll') waits.push(ctx.retryInMs); });
+    r.onUnauthorized(() => refusals.push(1));
+    await r.start();
+    await waitFor(() => waits.length >= 5, 'five failed polls');
+    assert.deepEqual(waits.slice(0, 5), [20, 40, 80, 80, 80]);
+    answer.status = 0;
+    const ok = counts.polls;
+    await waitFor(() => counts.polls >= ok + 3, 'polls succeeding');
+    answer.status = 503;
+    const before = waits.length;
+    await waitFor(() => waits.length >= before + 1, 'a failure after a success');
+    assert.equal(waits[before], 20);
+    assert.equal(refusals.length, 0);
+    assert.equal(r.polling, true);
+    await r.stop();
+  });
 });
 
 describe('subjectMatches', () => {

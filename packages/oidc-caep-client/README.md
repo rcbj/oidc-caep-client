@@ -239,6 +239,7 @@ The receiver also has these generic hooks:
 - `onAnyEvent(fn)` runs for every event.
 - `onUnhandledEvent(fn)` runs for events that have no specific handler.
 - `onError(fn)` runs on errors.
+- `onUnauthorized(fn)` (or `handlers.unauthorized`) runs when the transmitter answers a poll with 401, below.
 
 Every handler receives `{ type, name, payload, subject, eventTimestamp, initiatingEntity, reasonAdmin, reasonUser, jti, iss, aud, iat, txn, set, raw }`. Use `subjectMatches(evt.subject, { iss, sub, sid, email, email_verified })` to tell whether an event is about your user. An email or phone number counts only when verified, and a session-scoped subject matches only the identity holding that `sid`.
 
@@ -262,6 +263,17 @@ In addition, a replayed `jti` is dropped.
 - `stop()` sends the acknowledgements still owed. A handler may await it on its own receiver: it then returns at once, and the poll in flight sends them when it ends.
 - The poll endpoint must use TLS and share an origin with the transmitter (`trustedPollOrigins` adds others), because every poll carries the person's access token.
 - Errors go to `onError`; without one, they are written to `console.error`, so a lost signal always leaves a trace.
+
+**A 401 stops polling.** When the transmitter answers a poll with 401, the access token is no longer accepted: it was revoked, it expired, or the session it came from ended. The receiver stops polling at once and never sends that token again by itself. It calls `onUnauthorized(fn)` with the error and `{ consecutive }`, the number of polls in a row refused since the last one that succeeded, and `onError` gets the error with `phase: 'poll'` and `unauthorized: true`. Refresh the token (`tokens.refresh(key)`, or `getTokenSet({ forceRefresh: true })` from `AccountManager`) and call `resume()`; when the refresh is refused, or `consecutive` is more than 1, treat the sign-in as ended. **Any other failed poll backs off**: the next is after twice `pollIntervalMs`, then four times, up to `maxPollBackoffMs` (default 60000), and `onError`'s context carries `retryInMs`. A poll that succeeds goes back to the interval.
+
+```js
+caep.onUnauthorized(async (err, { consecutive }) => {
+  if (consecutive === 1) {
+    try { await tokens.refresh('user'); caep.resume(); return; } catch { /* refused */ }
+  }
+  signOutLocally('Your session has ended. Sign in again.');
+});
+```
 
 ## API summary
 
