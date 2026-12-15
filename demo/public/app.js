@@ -381,7 +381,7 @@ async function adoptListed(account, getTokenSet) {
 
 function makeReceiver(account, getTokenSet, streamId) {
   const c = config.caep;
-  return new SSFReceiver({
+  const r = new SSFReceiver({
     transmitterIssuer: transmitterIssuer(),
     streamId,
     // Every management and poll call carries THIS account's access token, with a DPoP proof when bound.
@@ -391,6 +391,41 @@ function makeReceiver(account, getTokenSet, streamId) {
     pollIntervalMs: 5000,
     handlers: handlersFor(account.key, getTokenSet),
   });
+  // A 401 stops the receiver's polling; what it means for the account is decided here.
+  r.onUnauthorized((err, { consecutive }) => tokenRefused(account.key, getTokenSet, { receiver: r, consecutive, err }));
+  return r;
+}
+
+/**
+ * The transmitter refused this account's access token with 401. The receiver has stopped polling with it.
+ * A token that merely expired can be refreshed; one that was revoked, or whose session ended at the identity
+ * provider, cannot. So: one forced refresh, then poll again (or start again, when the refusal came while
+ * starting). If the refresh is refused, or the new token is refused too, the sign-in is over here as well:
+ * the account is ended, its tokens discarded, and the person asked to sign in again. Never a loop: a receiver
+ * used to poll every 5 s with a revoked token until the page was closed (#103).
+ * @returns {Promise<void>}
+ */
+async function tokenRefused(key, getTokenSet, { receiver, consecutive = 1, err, restart } = {}) {
+  if (caep.key !== key || accounts.get(key)?.status !== 'signed-in') return;
+  // A receiver this tab has already replaced is stopped and left alone.
+  if (receiver && caep.receiver && caep.receiver !== receiver) return;
+  if (consecutive === 1) {
+    let refreshed = false;
+    try {
+      await getTokenSet({ forceRefresh: true });
+      refreshed = true;
+    } catch { /* the refresh was refused too: the sign-in is over */ }
+    if (refreshed) {
+      if (caep.key !== key) return;
+      if (restart) await restart();
+      else receiver?.resume();
+      return;
+    }
+  }
+  const why = 'The identity provider no longer accepts this sign-in: its session was revoked or has ended. Sign in again.';
+  log({ account: key, name: 'transmitter refused the token', action: `HTTP 401 from the transmitter (${describe(err)}): session ended; its cached tokens discarded.` });
+  await accounts.end(key, why).catch((e) => { ui.error = `Could not end ${labelOf(accounts.get(key))}: ${describe(e)}`; });
+  render();
 }
 
 /** Quiet stream-card state: a note, not the red transmitter error. */
@@ -405,7 +440,7 @@ function receiverOn() {
 }
 
 /** onActivate: read the account's stream and act on what it queued while dormant. */
-async function startCaep(account, getTokenSet) {
+async function startCaep(account, getTokenSet, { retried = false } = {}) {
   if (!receiverOn()) return;
   const key = account.key;
   caep = { key, receiver: undefined, state: { status: 'connecting', transmitter: transmitterIssuer() } };
@@ -466,6 +501,13 @@ async function startCaep(account, getTokenSet) {
     caep.state = { status: 'connected', transmitter: transmitterIssuer(), streamStatus: r.stream.status ?? 'enabled', write };
     if (write) r.requestVerification({ timeoutMs: 30_000 }).catch(() => {});
   } catch (err) {
+    if (caep.key === key && err?.status === 401) {
+      // Refused while catching up (a token revoked while this page was closed): the same decision as a refused poll.
+      await tokenRefused(key, getTokenSet, {
+        consecutive: retried ? 2 : 1, err, restart: () => startCaep(account, getTokenSet, { retried: true }),
+      });
+      return;
+    }
     // Shown on the stream card; the account is still activated so the person is not locked out by an
     // unreachable transmitter.
     if (caep.key === key) caep.state = { status: 'error', transmitter: transmitterIssuer(), error: `Could not catch up: ${describe(err)}` };

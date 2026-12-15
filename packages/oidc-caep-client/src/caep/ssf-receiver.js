@@ -57,6 +57,24 @@ const NAMED_HANDLERS = {
  * @property {string} [jti]          The SET concerned, when there is one.
  * @property {SecurityEvent} [event] The event whose handler threw.
  * @property {boolean} [willRetry]   The SET was left for the transmitter to send again.
+ * @property {boolean} [unauthorized] The transmitter answered 401 to a poll: the access token is no longer
+ *           accepted (revoked, expired, or its grant or session ended). Polling has STOPPED; it never resumes
+ *           with that token by itself. See `onUnauthorized()`.
+ * @property {number} [retryInMs]    A poll that failed for any other reason is tried again after this many
+ *           milliseconds (the backoff).
+ */
+
+/**
+ * @typedef {object} SSFUnauthorizedContext
+ * @property {number} consecutive  How many polls in a row were refused with 401 since the last poll that
+ *           succeeded. 1 the first time; more than 1 means a new token was already tried and refused too.
+ */
+
+/**
+ * @callback SSFUnauthorizedHandler
+ * @param {Error & { code?: string, status?: number }} error  The refusal (`status` 401).
+ * @param {SSFUnauthorizedContext} context
+ * @returns {unknown}
  */
 
 /**
@@ -96,6 +114,9 @@ const SSF_URL_MEMBERS = ['jwks_uri', 'configuration_endpoint', 'status_endpoint'
  * @property {string} [streamId]        Use an existing stream instead of creating one.
  * @property {string} [description]
  * @property {number} [pollIntervalMs]  Default 5000.
+ * @property {number} [maxPollBackoffMs] A poll that fails (other than a 401) is retried after twice the
+ *           interval, then four times, and so on, up to this. Default 60000. A poll that succeeds goes back
+ *           to `pollIntervalMs`. A 401 is not retried at all: polling stops (see `onUnauthorized()`).
  * @property {number} [maxEvents]       Max SETs per poll. Default 25.
  * @property {number} [clockToleranceSec] Default 60.
  * @property {number} [maxSetAgeSec]    Reject SETs whose `iat` is older than this (seconds). Default 0: no limit.
@@ -120,7 +141,7 @@ const SSF_URL_MEMBERS = ['jwks_uri', 'configuration_endpoint', 'status_endpoint'
  * @property {number} [jtiCacheSize]    Replay-protection window size. Default 10000.
  * @property {number} [httpTimeoutMs]
  * @property {typeof fetch} [fetch]
- * @property {Partial<Record<keyof typeof NAMED_HANDLERS, SecurityEventHandler>>} [handlers]
+ * @property {Partial<Record<keyof typeof NAMED_HANDLERS, SecurityEventHandler>> & { unauthorized?: SSFUnauthorizedHandler }} [handlers]
  * @property {SecurityEventHandler|null} [onEventReceived]  Your logic for every accepted event: called
  *           once per event, before the typed handlers, and awaited. Default `logEventReceived`, which
  *           prints the event to the console. `null` turns it off. A throw goes to `onError` with
@@ -148,6 +169,11 @@ export class SSFReceiver {
   #anyHandlers = new Set();
   #unhandledHandlers = new Set();
   #errorHandlers = new Set();
+  #unauthorizedHandlers = new Set();
+  /** Polls in a row that failed for a reason other than 401: the backoff's exponent. */
+  #pollFailures = 0;
+  /** Polls in a row refused with 401 since the last one that succeeded. */
+  #unauthorizedPolls = 0;
   #seenJtis = new Map();
   #pendingVerifications = new Map();
   #pollTimer;
@@ -172,6 +198,7 @@ export class SSFReceiver {
     this.#cfg = {
       eventsRequested: Object.values(CAEP),
       pollIntervalMs: 5000,
+      maxPollBackoffMs: 60_000,
       maxEvents: 25,
       clockToleranceSec: 60,
       maxSetAgeSec: 0,
@@ -192,6 +219,7 @@ export class SSFReceiver {
       if (name === 'any') this.onAnyEvent(fn);
       else if (name === 'unhandled') this.onUnhandledEvent(fn);
       else if (name === 'error') this.onError(fn);
+      else if (name === 'unauthorized') this.onUnauthorized(fn);
       else if (NAMED_HANDLERS[name]) this.onEvent(NAMED_HANDLERS[name], fn);
       else throw new TypeError(`Unknown handler "${name}"`);
     }
@@ -292,6 +320,16 @@ export class SSFReceiver {
    * @returns {this}
    */
   onError(handler) { assertFn(handler); this.#errorHandlers.add(handler); return this; }
+  /**
+   * Called with (error, { consecutive }) when the transmitter answers 401 to a poll. Polling has stopped by
+   * then: the token was revoked, expired, or its grant or session ended, and asking again with it can only
+   * be refused again. Get a new token and call `resume()`, or, when that cannot be done (the refresh or
+   * rotation is refused too, or `consecutive` is more than 1), treat the sign-in as ended. Also passed as
+   * `handlers.unauthorized`. The error also goes to `onError` with `phase: 'poll'` and `unauthorized: true`.
+   * @param {SSFUnauthorizedHandler} handler
+   * @returns {this}
+   */
+  onUnauthorized(handler) { assertFn(handler); this.#unauthorizedHandlers.add(handler); return this; }
 
   /**
    * Removes a handler previously registered with onEvent / on<Name>.
@@ -617,6 +655,22 @@ export class SSFReceiver {
     return Object.entries(claims.events).map(([type, payload]) => toSecurityEvent(type, payload ?? {}, claims, token));
   }
 
+  /**
+   * Starts polling again on the stream this receiver already has, at once, after polling stopped on a 401
+   * (`onUnauthorized()`). Call it once the application holds a new token: `authorizationHeaders` or
+   * `accessToken` is asked for the token again on every request. Does nothing while polling, or before
+   * `start()`.
+   */
+  resume() {
+    if (this.#polling || !this.stream) return;
+    this.#startPolling();
+  }
+
+  /** True while the poll loop runs: from `start()` until `stop()`, or until a poll is refused with 401. */
+  get polling() {
+    return this.#polling;
+  }
+
   /** Triggers an immediate poll (poll delivery only). */
   pollNow() {
     if (!this.#polling) return;
@@ -788,6 +842,7 @@ export class SSFReceiver {
 
   #startPolling() {
     this.#polling = true;
+    this.#pollFailures = 0;
     this.pollNow();
   }
 
@@ -797,12 +852,46 @@ export class SSFReceiver {
     let delay = this.#cfg.pollIntervalMs;
     try {
       const { moreAvailable } = await this.poll();
+      this.#pollFailures = 0;
+      this.#unauthorizedPolls = 0;
       if (moreAvailable) delay = 0;
     } catch (err) {
-      this.#emitError(err, { phase: 'poll' });
+      if (err?.status === 401) {
+        // The transmitter no longer accepts this token: revoked, expired, or its grant or session ended.
+        // Every later poll with it is refused the same way: iya-sts logged one refusal every 5 s for eight
+        // minutes from a page that kept polling with a revoked person's token (gnap-caep-js#69, oidc-caep-client#103). So polling stops
+        // here, and the application decides: a new token and resume(), or the sign-in ended.
+        this.#polling = false;
+        clearTimeout(this.#pollTimer);
+        this.#unauthorizedPolls += 1;
+        this.#emitError(err, { phase: 'poll', unauthorized: true });
+        this.#emitUnauthorized(err, { consecutive: this.#unauthorizedPolls });
+        return;
+      }
+      // Anything else may pass (the transmitter down, the network gone): back off rather than ask every interval.
+      this.#pollFailures += 1;
+      delay = this.#backoffMs();
+      this.#emitError(err, { phase: 'poll', retryInMs: delay });
     }
     if (this.#pollAgain) delay = 0;
     if (this.#polling) this.#scheduleLoop(delay);
+  }
+
+  /** The wait after `#pollFailures` failed polls in a row: the interval doubled per failure, capped. */
+  #backoffMs() {
+    const base = this.#cfg.pollIntervalMs;
+    const cap = Math.max(base, this.#cfg.maxPollBackoffMs);
+    return Math.min(cap, base * 2 ** Math.min(this.#pollFailures, 30));
+  }
+
+  #emitUnauthorized(err, context) {
+    for (const h of this.#unauthorizedHandlers) {
+      try {
+        Promise.resolve(h(err, context)).catch((e) => this.#emitError(e, { phase: 'handler' }));
+      } catch (e) {
+        this.#emitError(e, { phase: 'handler' });
+      }
+    }
   }
 
   /** @returns {Promise<boolean>} false when a handler threw */
