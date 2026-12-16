@@ -98,7 +98,14 @@ caep
   .onRiskLevelChange((evt) => {
     if (evt.payload.current_level === 'HIGH') signOutLocally('Unusual activity was detected.');
   })
-  .onError((err, ctx) => console.warn('CAEP', ctx.phase, err.message));
+  .onError((err, ctx) => console.warn('CAEP', ctx.phase, err.message))
+  // A 401: polling has stopped. Refresh once and resume, or the sign-in is over.
+  .onUnauthorized(async (err, { consecutive }) => {
+    if (consecutive === 1) {
+      try { await tokens.refresh('user'); caep.resume(); return; } catch { /* refused */ }
+    }
+    signOutLocally('Your session has ended. Sign in again.');
+  });
 
 await caep.start({ catchUp: true });
 ```
