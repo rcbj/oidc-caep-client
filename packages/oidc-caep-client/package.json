@@ -54,10 +54,10 @@
     "node": ">=24.22.1"
   },
   "dependencies": {
-    "@noble/curves": "^2.5.0",
+    "@noble/curves": "^2.5.2",
     "@noble/hashes": "^2.5.0",
-    "@noble/post-quantum": "^0.8.0",
-    "jose": "^6.2.19"
+    "@noble/post-quantum": "^0.8.1",
+    "jose": "^6.3.1"
   },
   "author": "Iya CyberSecurity Solutions, LLC",
   "publishConfig": {
@@ -65,6 +65,6 @@
     "provenance": true
   },
   "devDependencies": {
-    "typescript": "7.0.2"
+    "typescript": "7.1.2"
   }
 }
