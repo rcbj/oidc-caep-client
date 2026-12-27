@@ -134,6 +134,8 @@ const { client } = await OIDCClient.register(metadata, {
 
 The registration always requests `token_endpoint_auth_method: none`. It fails if the OP issues a client secret, or registers a different ID token `alg` than requested (`registration_mismatch`). `readClientRegistration()` and `deleteClientRegistration()` implement RFC 7592.
 
+`authorizationGrantProfilesSupported` on the config, or `authorization_grant_profiles_supported` on the registration metadata, is an optional list of authorization grant profiles this application implements (draft-ietf-oauth-identity-assertion-authz-grant). Set it only for profiles the application implements. When it is unset, the registration request omits the member. The library does not add `urn:ietf:params:oauth:grant-profile:id-jag`. Advertising that profile requires `grant_types` to include `urn:ietf:params:oauth:grant-type:token-exchange` and `urn:ietf:params:oauth:grant-type:jwt-bearer`. `client.clientIdMetadataDocument()` publishes the same list in a Client ID Metadata Document, with `token_endpoint_auth_method: none`, and includes `client_id` only when that identifier is an `https` URL. A client secret cannot appear in that document. `dynamicRegistrationMetadata()` and `clientIdMetadataDocument()` build either document without registering. `ID_JAG_GRANT_PROFILE` is the profile identifier, for an application that implements it.
+
 ## Several accounts in one browser
 
 Some OPs keep several people signed in in one browser and let each request say which one it is for. iya-sts does this with `authn.multipleAccounts`, which is on by default. `AccountManager` is the relying party's side of that, and it follows two rules:
@@ -313,6 +315,7 @@ These are the `OIDCClient` config options:
 | `clockToleranceSec` | 30 |
 | `httpTimeoutMs` | 10000 |
 | `fetch` | global `fetch` |
+| `authorizationGrantProfilesSupported` | — | Grant profiles this client implements. Omitted from registration metadata and a Client ID Metadata Document when unset. The library does not add `urn:ietf:params:oauth:grant-profile:id-jag`. |
 
 `signals` defaults to on. `"signals": false` in the client configuration turns CAEP and RISC off and drops `ssf.read` and `ssf.manage` from the authorization request, and from a refresh that sends a scope, including when `scope` or the demo's `oidc.json` still lists them. Other scopes stay. Sign-in itself is unchanged: discovery reads the OpenID provider metadata only and does not fetch `/.well-known/ssf-configuration`. The demo page does not contact a transmitter when `signals` is false. The demo's existing `caep.enabled: false` still skips the receiver, and a file value `"signals": false` wins over `caep.enabled: true`.
 

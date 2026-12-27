@@ -888,8 +888,35 @@ describe('dynamic client registration', () => {
     const sent = op.state.registrations[0];
     assert.equal(sent.body.token_endpoint_auth_method, 'none');
     assert.equal(sent.body.dpop_bound_access_tokens, true);
+    assert.equal(Object.hasOwn(sent.body, 'authorization_grant_profiles_supported'), false);
+    assert.equal(Object.hasOwn(client.config, 'authorizationGrantProfilesSupported'), false);
     assert.equal(sent.authorization, 'Bearer iat');
     assert.equal(client.config.idTokenSignedResponseAlg, 'ES256');
+  });
+
+  it('advertises an authorization grant profile only when the application sets it, with the ID-JAG grant types', async () => {
+    const profile = 'urn:ietf:params:oauth:grant-profile:id-jag';
+    const grants = ['authorization_code', 'urn:ietf:params:oauth:grant-type:token-exchange', 'urn:ietf:params:oauth:grant-type:jwt-bearer'];
+    await assert.rejects(
+      OIDCClient.register(op.metadata, { ...request(), authorization_grant_profiles_supported: [profile] }, { fetch: op.fetch }),
+      /token-exchange/,
+    );
+    assert.equal(op.state.registrations.length, 0);
+    const { client } = await OIDCClient.register(op.metadata, {
+      ...request(),
+      grant_types: grants,
+      authorizationGrantProfilesSupported: [profile],
+    }, { fetch: op.fetch });
+    const sent = op.state.registrations[0];
+    assert.deepEqual(sent.body.authorization_grant_profiles_supported, [profile]);
+    assert.equal(Object.hasOwn(sent.body, 'authorizationGrantProfilesSupported'), false);
+    assert.deepEqual(client.config.authorizationGrantProfilesSupported, [profile]);
+    const fromConfig = await OIDCClient.register(op.metadata, { ...request(), grant_types: grants }, {
+      fetch: op.fetch,
+      authorizationGrantProfilesSupported: [profile],
+    });
+    assert.deepEqual(op.state.registrations.at(-1).body.authorization_grant_profiles_supported, [profile]);
+    assert.deepEqual(fromConfig.client.config.authorizationGrantProfilesSupported, [profile]);
   });
 
   it('refuses a confidential registration or a substituted alg', async () => {

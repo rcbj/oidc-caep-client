@@ -76,4 +76,11 @@ export async function app(): Promise<void> {
   await OIDCClient.discover({ issuer: 'https://idp.example.com', clientId: 'my-spa', signals: false });
   // @ts-expect-error signals must be a boolean
   await OIDCClient.discover({ issuer: 'https://idp.example.com', clientId: 'my-spa', signals: 'no' });
+  await OIDCClient.discover({
+    issuer: 'https://idp.example.com',
+    clientId: 'my-spa',
+    authorizationGrantProfilesSupported: ['urn:ietf:params:oauth:grant-profile:id-jag'],
+  });
+  // @ts-expect-error authorizationGrantProfilesSupported is a list of profile identifiers
+  await OIDCClient.discover({ issuer: 'https://idp.example.com', clientId: 'my-spa', authorizationGrantProfilesSupported: 'urn:ietf:params:oauth:grant-profile:id-jag' });
 }

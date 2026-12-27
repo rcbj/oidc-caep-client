@@ -1,4 +1,5 @@
 import { SUPPORTED_ID_TOKEN_ALGS } from './algs.js';
+import { dynamicRegistrationMetadata } from './client-metadata.js';
 import { OIDCClientError, ValidationError } from './errors.js';
 import { httpRequest, readJson } from './http.js';
 import { isSecureUrl } from './util.js';
@@ -35,10 +36,12 @@ export async function registerClient(providerMetadata, clientMetadata, { initial
   if (!allowInsecureRequests && !isSecureUrl(endpoint)) {
     throw new ValidationError(`registration_endpoint must use https: ${endpoint}`, { code: 'insecure_endpoint' });
   }
-  if (!Array.isArray(clientMetadata?.redirect_uris) || !clientMetadata.redirect_uris.length) {
+  // Drops a profiles list that was not set, and refuses an ID-JAG advertisement without its grant types.
+  const metadata = dynamicRegistrationMetadata(clientMetadata);
+  if (!Array.isArray(metadata.redirect_uris) || !metadata.redirect_uris.length) {
     throw new TypeError('clientMetadata.redirect_uris is required');
   }
-  const alg = clientMetadata.id_token_signed_response_alg;
+  const alg = metadata.id_token_signed_response_alg;
   if (alg && !SUPPORTED_ID_TOKEN_ALGS.includes(alg)) {
     throw new ValidationError(`Refusing to register id_token_signed_response_alg ${alg}: this library cannot verify it`);
   }
@@ -49,14 +52,14 @@ export async function registerClient(providerMetadata, clientMetadata, { initial
 
   const headers = { 'content-type': 'application/json', accept: 'application/json' };
   if (initialAccessToken) headers.authorization = `Bearer ${initialAccessToken}`;
-  const res = await httpRequest(endpoint, { ...httpOpts, method: 'POST', headers, body: JSON.stringify(clientMetadata) });
+  const res = await httpRequest(endpoint, { ...httpOpts, method: 'POST', headers, body: JSON.stringify(metadata) });
   const registration = await readJson(res);
   if (!registration?.client_id) throw new ValidationError('Registration response is missing client_id', { response: registration });
 
   for (const key of MUST_MATCH) {
-    if (clientMetadata[key] !== undefined && registration[key] !== undefined && registration[key] !== clientMetadata[key]) {
+    if (metadata[key] !== undefined && registration[key] !== undefined && registration[key] !== metadata[key]) {
       throw new ValidationError(
-        `The OP registered ${key}=${registration[key]} instead of the requested ${clientMetadata[key]}`,
+        `The OP registered ${key}=${registration[key]} instead of the requested ${metadata[key]}`,
         { code: 'registration_mismatch', response: registration },
       );
     }

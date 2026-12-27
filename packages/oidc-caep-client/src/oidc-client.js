@@ -7,6 +7,7 @@ import { DPOP_ALGS, DPoPKey, DPoPNonceCache, MemoryKeyStore, wantsDpopNonce } fr
 import { OAuthError, OIDCClientError, ValidationError } from './errors.js';
 import { httpRequest, readJson } from './http.js';
 import { codeChallengeS256, generateCodeVerifier, randomToken } from './pkce.js';
+import { clientIdMetadataDocument as buildClientIdMetadataDocument, dynamicRegistrationMetadata, readAuthorizationGrantProfiles } from './client-metadata.js';
 import { registerClient } from './registration.js';
 import { TransactionStore } from './stores.js';
 import { TokenSet } from './token-set.js';
@@ -78,6 +79,10 @@ const ENDPOINTS = ['issuer', 'authorization_endpoint', 'token_endpoint', 'jwks_u
  * @property {number} [httpTimeoutMs]           Per-request timeout (default 10000).
  * @property {number} [discoveryCacheTtlMs]     How long discovered metadata is cached (default 1h).
  * @property {typeof fetch} [fetch]             Custom fetch implementation.
+ * @property {string[]} [authorizationGrantProfilesSupported] Authorization grant profiles this client implements
+ *           (draft-ietf-oauth-identity-assertion-authz-grant). Also accepted as `authorization_grant_profiles_supported`.
+ *           Omitted, registration metadata and a Client ID Metadata Document leave that member out. This library
+ *           does not add `urn:ietf:params:oauth:grant-profile:id-jag`.
  */
 
 /**
@@ -130,6 +135,10 @@ export class OIDCClient extends Emitter {
       issuer: config.issuer ?? config.metadata.issuer,
       signals: config.signals ?? true,
     };
+    const profiles = readAuthorizationGrantProfiles(this.#config);
+    delete this.#config.authorizationGrantProfilesSupported;
+    delete this.#config.authorization_grant_profiles_supported;
+    if (profiles) this.#config.authorizationGrantProfilesSupported = profiles;
     this.#config.transactionStore ??= new TransactionStore();
   }
 
@@ -164,7 +173,11 @@ export class OIDCClient extends Emitter {
    */
   static async register(providerMetadata, clientMetadata, { initialAccessToken, ...config } = {}) {
     validateOpenIdProviderMetadata(providerMetadata);
-    const request = { ...clientMetadata, token_endpoint_auth_method: 'none' };
+    const configuredProfiles = readAuthorizationGrantProfiles(config);
+    const request = dynamicRegistrationMetadata(
+      { ...clientMetadata, token_endpoint_auth_method: 'none' },
+      { authorizationGrantProfilesSupported: configuredProfiles },
+    );
     if (dpopMode(config.dpop, providerMetadata) && request.dpop_bound_access_tokens === undefined) request.dpop_bound_access_tokens = true;
     const registration = await registerClient(providerMetadata, request, {
       initialAccessToken,
@@ -182,8 +195,33 @@ export class OIDCClient extends Emitter {
       ...config,
       clientId: registration.client_id,
       idTokenSignedResponseAlg: registration.id_token_signed_response_alg ?? request.id_token_signed_response_alg ?? 'RS256',
+      ...(configuredProfiles === undefined && request.authorization_grant_profiles_supported
+        ? { authorizationGrantProfilesSupported: request.authorization_grant_profiles_supported }
+        : {}),
     });
     return { client, registration };
+  }
+
+  /**
+   * A Client ID Metadata Document for this public client. `token_endpoint_auth_method` is `none`.
+   * `client_id` is included only when it is an `https` URL. `authorization_grant_profiles_supported`
+   * is included only when this configuration or `fields` sets the list.
+   * @param {Record<string, any>} [fields]
+   * @returns {Record<string, any>}
+   */
+  clientIdMetadataDocument(fields = {}) {
+    const clientId = this.#config.clientId;
+    const scope = this.#config.scope;
+    return buildClientIdMetadataDocument({
+      ...(typeof clientId === 'string' && clientId.startsWith('https://') ? { client_id: clientId } : {}),
+      ...(this.#config.redirectUri ? { redirect_uris: [this.#config.redirectUri] } : {}),
+      ...(this.#config.postLogoutRedirectUri ? { post_logout_redirect_uris: [this.#config.postLogoutRedirectUri] } : {}),
+      ...(scope ? { scope } : {}),
+      token_endpoint_auth_method: 'none',
+      ...fields,
+    }, {
+      authorizationGrantProfilesSupported: this.#config.authorizationGrantProfilesSupported,
+    });
   }
 
   get issuer() { return this.#config.issuer; }

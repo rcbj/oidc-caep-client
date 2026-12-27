@@ -1,4 +1,5 @@
 export { OIDCClient } from './oidc-client.js';
+export { ID_JAG_GRANT_PROFILE, clientIdMetadataDocument, dynamicRegistrationMetadata, normalizeGrantProfiles } from './client-metadata.js';
 export { ASYMMETRIC_JWS_ALGS, SUPPORTED_ID_TOKEN_ALGS } from './algs.js';
 export { registerClient, readClientRegistration, deleteClientRegistration } from './registration.js';
 export { TokenManager } from './token-manager.js';
