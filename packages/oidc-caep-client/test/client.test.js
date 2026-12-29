@@ -5,7 +5,7 @@ import { calculateJwkThumbprint, createLocalJWKSet, decodeProtectedHeader, expor
 import {
   AccountManager, CAEP, clearDiscoveryCache, DPoPKey, logEventReceived, needsInteraction, OAuthError, OIDCClient, registerClient, SETValidationError, SSF, SSFReceiver, Subject,
   DPOP_ALGS, generateEncryptionKey, JWE_DECRYPT_FAILED, MemoryKeyStore, MemoryTokenStore, subjectMatches, TokenManager, TransactionStore, WebStorageKeyStore,
-  RandomCacheKeyProvider, RISC, SIGNAL_REVOCATIONS, TokenSet,
+  RandomCacheKeyProvider, RISC, SIGNAL_REVOCATIONS, StaticCacheKeyProvider, TokenSet,
 } from '../src/index.js';
 import { inspect } from 'node:util';
 import { onceEvent } from '../src/util.js';
@@ -1217,6 +1217,29 @@ describe('SSF / CAEP receiver (poll)', () => {
     await r2.stop();
   });
 
+  it('a retryable handler error leaves the SET unacknowledged and unreported, however often, until it succeeds', async () => {
+    let ready = false;
+    const errors = [];
+    const r = await receiver({ pollIntervalMs: 60_000, maxDeliveryAttempts: 1 });
+    r.onSessionRevoked(() => {
+      if (!ready) throw Object.assign(new Error('key not held yet'), { retryable: true, code: 'cache_key_unavailable' });
+    }).onError((err, ctx) => errors.push({ code: err.code, willRetry: ctx.willRetry }));
+    await r.start();
+    await settle();
+    const s = stream(r);
+    s.queue.set('j1', await op.makeSet(s, CAEP.SESSION_REVOKED, {}, alice()));
+    for (let i = 0; i < 3; i++) await r.poll();
+    assert.equal(s.queue.size, 1, 'not acknowledged');
+    assert.equal(s.errs, undefined, 'not reported');
+    assert.ok(!errors.some((e) => e.code === 'handler_failed'), 'not given up on');
+    assert.ok(errors.every((e) => e.willRetry === true));
+    ready = true;
+    await r.poll();
+    await r.poll();
+    assert.equal(s.queue.size, 0, 'acknowledged once handled');
+    await r.stop();
+  });
+
   it('reports a handler failure on the console when no onError is registered', async () => {
     const lines = [];
     const original = console.error;
@@ -2101,6 +2124,82 @@ describe('token cache with a provider: lifetimes, refresh races, signals, DPoP m
         assert.equal(await store.getAsync(who.account.key), undefined, `${type}: the tokens are gone`);
         assert.equal(m.get(other.account.key).status, 'signed-in', type);
       }
+    });
+
+    it('an account-wide event with a complex subject ends the user\'s accounts whatever session it names', async () => {
+      const client = await newClient();
+      const m = await tab(client, new MemoryTokenStore());
+      const one = await add(m, 'dave');
+      const other = await add(m, 'erin');
+      const rr = fakeReceiver();
+      m.revokeOnSignals(rr);
+      const complex = { format: 'complex', user: Subject.issSub(op.issuer, 'dave'), session: { format: 'opaque', id: 'some-other-session' } };
+      await rr.deliver(RISC.ACCOUNT_DISABLED, complex);
+      assert.equal(m.get(one.account.key).status, 'ended');
+      assert.equal(m.get(other.account.key).status, 'signed-in');
+      // session-revoked alone is narrowed to the session it names.
+      const n = await tab(client, new MemoryTokenStore());
+      const kept = await add(n, 'dave');
+      const nr = fakeReceiver();
+      n.revokeOnSignals(nr);
+      await nr.deliver(CAEP.SESSION_REVOKED, complex);
+      assert.equal(n.get(kept.account.key).status, 'signed-in');
+    });
+
+    it('a cache this process cannot read yet is neither taken for empty nor changed, and the event is left for redelivery', async () => {
+      const client = await newClient();
+      const map = new Map();
+      const k1 = new Uint8Array(32).fill(1);
+      const k2 = new Uint8Array(32).fill(2);
+      const index = new Uint8Array(32).fill(3);
+      // Process A holds k1 and k2 and writes with k2; process B holds k1 only.
+      const storeA = new MemoryTokenStore({ map, cacheKeyProvider: new StaticCacheKeyProvider({ k2, k1 }, 'k2', index) });
+      const storeB = new MemoryTokenStore({ map, cacheKeyProvider: new StaticCacheKeyProvider({ k1 }, 'k1', index) });
+      const a = await tab(client, storeA);
+      const dave = await add(a, 'dave');
+      const before = new Map(map);
+
+      const b = new AccountManager(client, { store: storeB, tabStore: new MemoryTokenStore(), broadcast: false });
+      managers.push(b);
+      await assert.rejects(b.init(), (e) => e.code === 'cache_key_unavailable');
+      const br = fakeReceiver();
+      b.revokeOnSignals(br);
+      await assert.rejects(br.deliver(RISC.ACCOUNT_DISABLED, Subject.issSub(op.issuer, 'dave')),
+        (e) => e.retryable === true && e.code === 'cache_key_unavailable');
+      assert.deepEqual([...map.keys()].sort(), [...before.keys()].sort(), 'B wrote nothing');
+      for (const [k, v] of before) assert.equal(map.get(k), v, 'and changed nothing');
+
+      // A, which holds the key, applies it; a redelivery changes nothing.
+      const ar = fakeReceiver();
+      a.revokeOnSignals(ar);
+      await ar.deliver(RISC.ACCOUNT_DISABLED, Subject.issSub(op.issuer, 'dave'));
+      assert.equal(a.get(dave.account.key).status, 'ended');
+      assert.equal(await storeA.getAsync(dave.account.key), undefined);
+      await ar.deliver(RISC.ACCOUNT_DISABLED, Subject.issSub(op.issuer, 'dave'));
+      assert.equal(a.get(dave.account.key).status, 'ended');
+    });
+
+    it('a key provider that fails while an event is applied leaves the account and the event for redelivery', async () => {
+      const client = await newClient();
+      const real = new StaticCacheKeyProvider({ k1: new Uint8Array(32).fill(1) }, 'k1', new Uint8Array(32).fill(3));
+      let down = false;
+      const provider = {
+        current: () => real.current(),
+        byId: async (kid) => { if (down) throw new Error('KMS unavailable'); return real.byId(kid); },
+        indexKey: () => real.indexKey(),
+      };
+      const store = new MemoryTokenStore({ cacheKeyProvider: provider });
+      const m = await tab(client, store);
+      const dave = await add(m, 'dave');
+      const rr = fakeReceiver();
+      m.revokeOnSignals(rr);
+      down = true;
+      await assert.rejects(rr.deliver(CAEP.TOKEN_CLAIMS_CHANGE, Subject.issSub(op.issuer, 'dave')), (e) => e.retryable === true);
+      down = false;
+      assert.equal(m.get(dave.account.key).status, 'signed-in');
+      assert.ok(await store.getAsync(dave.account.key), 'the tokens are still there');
+      await rr.deliver(CAEP.TOKEN_CLAIMS_CHANGE, Subject.issSub(op.issuer, 'dave'));
+      assert.equal(m.get(dave.account.key).status, 'tokens-missing');
     });
 
     it('endOn makes a credential change, new claims or a changed identifier end the account', async () => {

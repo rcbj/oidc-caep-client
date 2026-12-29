@@ -124,6 +124,8 @@ const SSF_URL_MEMBERS = ['jwks_uri', 'configuration_endpoint', 'status_endpoint'
  *           signals a stopped receiver catches up on. A replay is caught by its `jti` whatever its age.
  * @property {number} [maxDeliveryAttempts] How many times a SET whose handlers throw is left for the
  *           transmitter to send again before it is acknowledged anyway (`onError` gets `handler_failed`).
+ *           A handler error marked `retryable` (the token cache could not be changed yet) is not counted:
+ *           that SET is never acknowledged or reported until its handlers succeed.
  *           Default 5. A SET that can't be checked for a reason that may pass (a network error, a signing
  *           key not yet in the JWKS) is never reported as an error: it is left for redelivery until it can.
  * @property {boolean} [allowInsecureRequests] Allow non-TLS SSF URLs other than loopback. Default false.
@@ -777,6 +779,13 @@ export class SSFReceiver {
     } finally {
       this.#pollHandlers -= 1;
     }
+    if (handled === 'retry') {
+      // A handler could not change the cache for a reason that may pass (a key this process does not hold
+      // yet, a store or key provider that failed): neither acknowledged nor reported, however often, and
+      // not counted against maxDeliveryAttempts, so the transmitter keeps it for a process that can.
+      for (const evt of events) this.#seenJtis.delete(evt.jti);
+      return;
+    }
     if (!handled && this.#attempt(jti) < this.#cfg.maxDeliveryAttempts) {
       // Let the redelivery through the replay check: it is the same SET, not handled yet.
       for (const evt of events) this.#seenJtis.delete(evt.jti);
@@ -904,9 +913,14 @@ export class SSFReceiver {
   }
 
   /** @returns {Promise<boolean>} false when a handler threw */
+  /** @returns {Promise<boolean|'retry'>} true: every handler ran; 'retry': one threw a `retryable` error. */
   async #dispatchAll(events) {
-    let ok = true;
-    for (const evt of events) ok = (await this.#dispatch(evt)) && ok;
+    let ok = /** @type {boolean|'retry'} */ (true);
+    for (const evt of events) {
+      const r = await this.#dispatch(evt);
+      if (r === 'retry' || ok === 'retry') ok = 'retry';
+      else ok = r && ok;
+    }
     return ok;
   }
 
@@ -928,13 +942,14 @@ export class SSFReceiver {
     }
     const specific = this.#handlers.get(evt.type);
     const handlers = specific?.size ? [...specific] : [...this.#unhandledHandlers];
-    let ok = true;
+    let ok = /** @type {boolean|'retry'} */ (true);
     for (const h of [...handlers, ...this.#anyHandlers]) {
       try {
         await h(evt);
       } catch (err) {
-        ok = false;
-        this.#emitError(err, { phase: 'handler', event: evt });
+        if (err?.retryable) ok = 'retry';
+        else if (ok === true) ok = false;
+        this.#emitError(err, { phase: 'handler', event: evt, ...(err?.retryable ? { willRetry: true } : {}) });
       }
     }
     return ok;

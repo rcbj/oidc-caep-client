@@ -588,3 +588,100 @@ describe('token cache: provider failures, unknown keys, and one key per store', 
     for (const m of [m1, m2, one, two]) m.close();
   });
 });
+
+describe('token cache: review fixes', () => {
+  /** An application store over a Map, as `asSealedStore` is handed one. */
+  const mapStore = (map = new Map()) => ({
+    map,
+    get: async (k) => map.get(k),
+    set: async (k, v) => { map.set(k, v); },
+    delete: async (k) => { map.delete(k); },
+  });
+  const index = bytes(32, 9);
+
+  it('a reader with no key keeps an envelope another reader sealed (a miss, not deleted)', async () => {
+    const { asSealedStore } = await import('../src/stores.js');
+    const app = mapStore();
+    const sealed = asSealedStore(app, { cacheKeyProvider: new StaticCacheKeyProvider({ k1: bytes(32, 1) }, 'k1', index) });
+    await sealed.setAsync('acct', { a: 1 });
+    // A process with no key reads the slot its own (SHA-256) slot function names: put the envelope there.
+    const plain = asSealedStore(app);
+    const envelope = app.map.get(await sealed.slotOf('acct'));
+    app.map.set(await plain.slotOf('acct'), envelope);
+    assert.equal(await plain.getAsync('acct'), undefined);
+    assert.equal(app.map.get(await plain.slotOf('acct')), envelope, 'the envelope is still there');
+    assert.equal((await sealed.getAsync('acct')).a, 1);
+  });
+
+  it('with a key configured, a plaintext value planted at a raw key is removed, never served', async () => {
+    const { asSealedStore } = await import('../src/stores.js');
+    const app = mapStore();
+    const store = asSealedStore(app, { cacheKeyProvider: new StaticCacheKeyProvider({ k1: bytes(32, 1) }, 'k1', index) });
+    app.map.set('acct', { ...TOKENS, access_token: 'planted' });
+    assert.equal(await store.getAsync('acct'), undefined);
+    assert.equal(app.map.has('acct'), false, 'removed');
+    assert.equal(app.map.size, 0, 'and not sealed into a slot');
+
+    // The migration path is unchanged: MemoryTokenStore's synchronous set() is still read back.
+    const memory = new MemoryTokenStore();
+    memory.set('acct', { ...TOKENS });
+    assert.equal((await memory.getAsync('acct')).access_token, TOKENS.access_token);
+  });
+
+  it('a failed write leaves the plaintext value a synchronous set() kept', async () => {
+    let fail = false;
+    const provider = new StaticCacheKeyProvider({ k1: bytes(32, 1) }, 'k1', index);
+    const flaky = {
+      current: async () => { if (fail) throw new Error('KMS unavailable'); return provider.current(); },
+      byId: (kid) => provider.byId(kid),
+      indexKey: () => provider.indexKey(),
+    };
+    const store = new MemoryTokenStore({ cacheKeyProvider: flaky });
+    store.set('k', { v: 'plain' });
+    await new Promise((r) => setTimeout(r, 5));
+    fail = true;
+    await assert.rejects(store.setAsync('k', { v: 'sealed' }), (e) => e.code === 'cache_key_unavailable');
+    assert.deepEqual(store.get('k'), { v: 'plain' }, 'not removed before the write succeeded');
+    fail = false;
+    await store.setAsync('k', { v: 'sealed' });
+    assert.equal(store.get('k'), undefined, 'removed once it did');
+    assert.equal((await store.getAsync('k')).v, 'sealed');
+  });
+
+  it('two tabs rotating the IndexedDB key keep each other\'s new keys', async () => {
+    installIndexedDB(fakeIndexedDB());
+    const a = new IndexedDBCacheKeyProvider({ database: 'rot' });
+    const b = new IndexedDBCacheKeyProvider({ database: 'rot' });
+    await a.current();
+    await b.current();
+    const kidA = await a.rotate();
+    const kidB = await b.rotate();
+    const later = new IndexedDBCacheKeyProvider({ database: 'rot' });
+    assert.ok(await later.byId(kidA), 'the first rotation survives the second tab\'s');
+    assert.ok(await later.byId(kidB));
+    assert.equal((await later.current()).kid, kidB);
+  });
+
+  it('a base64url value that does not re-encode to itself is malformed', async () => {
+    const { fromBase64url } = await import('../src/util.js');
+    assert.deepEqual([...fromBase64url('AA')], [0]);
+    assert.throws(() => fromBase64url('AB'), /canonical/);
+    assert.throws(() => fromBase64url('A='), /base64url/);
+    const map = new Map();
+    const store = new MemoryTokenStore({ map });
+    // Find a value whose ciphertext leaves unused bits in its last base64url character.
+    for (let n = 0; ; n++) {
+      await store.setAsync('k', { pad: 'x'.repeat(n) });
+      const slot = await store.slotOf('k');
+      const env = map.get(slot);
+      if (env.ct.length % 4 === 0) continue;
+      const last = env.ct.at(-1);
+      const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+      const twin = alphabet[alphabet.indexOf(last) ^ 1];
+      map.set(slot, { ...env, ct: env.ct.slice(0, -1) + twin });
+      assert.equal(await store.getAsync('k'), undefined, 'not decrypted');
+      assert.equal(map.has(slot), false, 'deleted as malformed');
+      break;
+    }
+  });
+});

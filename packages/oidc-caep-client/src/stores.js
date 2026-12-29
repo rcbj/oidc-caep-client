@@ -235,7 +235,11 @@ export class SealedStore {
   /** What is in a slot: a record, nothing, a miss (keep it), or INVALID (delete it). */
   async #decode(slot, raw) {
     if (raw === undefined || raw === null) return undefined;
-    if (!this.#provider) return isRecord(raw) && !('ct' in raw) ? raw : INVALID;
+    if (!this.#provider) {
+      // An envelope is another reader's, one that holds a key: kept for it, a miss here.
+      if (raw && typeof raw === 'object' && raw.v === 1 && 'ct' in raw) return MISS;
+      return isRecord(raw) ? raw : INVALID;
+    }
     let result;
     try {
       result = await openEnvelope(this.#provider, this.#namespace, slot, raw);
@@ -260,18 +264,27 @@ export class SealedStore {
    * The entry for `key`, or undefined. An entry that does not authenticate or is not an envelope (a
    * plaintext record when a key is configured, a tampered one) is deleted. One written under a key id
    * the provider does not know is a miss and is KEPT: during a rolling rotation another process may
-   * know it. A provider that fails throws `cache_key_unavailable` and leaves the entry alone. A
-   * plaintext value kept under the caller's own key (the synchronous path, or a store from before the
-   * upgrade) is encrypted into its slot and removed.
+   * know it. A provider that fails throws `cache_key_unavailable` and leaves the entry alone.
+   *
+   * A plaintext value kept under the caller's own key is migrated (encrypted into its slot and removed)
+   * only by a store with a synchronous plaintext path (`MemoryTokenStore`, `WebStorageTokenStore`), or
+   * by one with no key configured. Anywhere else it is removed and answered as none.
+   *
+   * With `{ strict: true }`, an entry that is there but cannot be read yet (an unknown key id) throws
+   * `cache_key_unavailable` instead of answering none, for a caller that would otherwise overwrite it.
    * @param {string} key
+   * @param {{ strict?: boolean }} [opts]
    * @returns {Promise<CacheEntry|undefined>}
    */
-  async getEntry(key) {
+  async getEntry(key, { strict = false } = {}) {
     const slot = await this.slotOf(key);
     // After a synchronous set() or delete(), the encrypted entry is older than the plaintext path.
     const raw = this.#tombstones.has(key) ? undefined : await this.#backend.read(slot);
     const record = await this.#decode(slot, raw);
-    if (record === MISS) return undefined;
+    if (record === MISS) {
+      if (strict) throw new OIDCClientError('The cache entry is under a key this process does not hold yet', { code: 'cache_key_unavailable' });
+      return undefined;
+    }
     if (record === INVALID) {
       await this.#backend.cas(slot, raw?.version, undefined);
       return undefined;
@@ -279,9 +292,14 @@ export class SealedStore {
     if (!record) {
       const legacy = key === slot ? undefined : await this.#backend.read(key);
       if (legacy === undefined || legacy === null || isEnvelopeOrRecord(legacy)) return undefined;
-      await this.#backend.remove(key);
+      if (!this.#syncLegacy && this.#provider) {
+        // Not a migration path: with a key configured, only what the key sealed is a session.
+        await this.#backend.remove(key);
+        return undefined;
+      }
       await this.setAsync(key, legacy);
-      return this.getEntry(key);
+      if (!this.#syncLegacy) await this.#backend.remove(key);
+      return this.getEntry(key, { strict });
     }
     this.#logical.set(key, slot);
     const { value, version, createdAt, lastUsedAt } = record;
@@ -302,8 +320,6 @@ export class SealedStore {
    */
   async setAsync(key, value, { createdAt } = {}) {
     this.#tombstones.delete(key);
-    // A plaintext value under the caller's key is older than this write: it must not come back.
-    if (this.#syncLegacy) this.#backend.remove(key);
     const slot = await this.slotOf(key);
     for (let attempt = 0; attempt < 32; attempt++) {
       const raw = await this.#backend.read(slot);
@@ -311,6 +327,10 @@ export class SealedStore {
       const record = { version: nextVersion(raw?.version), createdAt: createdAt ?? now, lastUsedAt: now, value };
       if (await this.#backend.cas(slot, raw?.version, await this.#encode(slot, record))) {
         this.#logical.set(key, slot);
+        // A plaintext value under the caller's key is older than this write and must not come back. It is
+        // removed only now, once the write has succeeded, and not when a synchronous set() or delete()
+        // came in meanwhile (that one is newer, and removes this entry itself).
+        if (this.#syncLegacy && !this.#tombstones.has(key)) this.#backend.remove(key);
         return;
       }
     }

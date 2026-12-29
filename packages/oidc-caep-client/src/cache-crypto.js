@@ -238,13 +238,28 @@ export class IndexedDBCacheKeyProvider {
    * @returns {Promise<string>} The new key id.
    */
   async rotate() {
-    const s = await this.#load();
+    const loaded = await this.#load();
     const k = await generateKeySet();
-    const kids = [k.kid, ...Object.keys(s.keys).filter((x) => x !== s.current), s.current].slice(0, this.#maxKeys);
-    const all = { ...s.keys, [k.kid]: k.key };
-    const next = { current: k.kid, keys: Object.fromEntries(kids.map((x) => [x, all[x]])), indexKey: s.indexKey };
-    if (s.persistent) await this.#store().set(/** @type {any} */ (next));
-    this.#state = Promise.resolve({ ...next, persistent: s.persistent });
+    const next = (s) => {
+      // The previous current key first after the new one, then the others, newest kept.
+      const kids = [k.kid, s.current, ...Object.keys(s.keys).filter((x) => x !== s.current)].slice(0, this.#maxKeys);
+      const all = { ...s.keys, [k.kid]: k.key };
+      return { current: k.kid, keys: Object.fromEntries(kids.map((x) => [x, all[x]])), indexKey: s.indexKey };
+    };
+    if (!loaded.persistent) {
+      this.#state = Promise.resolve({ ...next(loaded), persistent: false });
+      return k.kid;
+    }
+    // Under the lock the tabs share, from what IndexedDB holds NOW: a rotation another tab made since this
+    // one loaded is kept, not overwritten, so the entries it wrote still decrypt.
+    const written = await withLock(`oidc-caep-client:cache-key:${this.#database}:${this.#name}`, async () => {
+      const store = this.#store();
+      const held = await store.get();
+      const record = next(valid(held) ? held : loaded);
+      await store.set(/** @type {any} */ (record));
+      return record;
+    });
+    this.#state = Promise.resolve({ ...written, persistent: true });
     return k.kid;
   }
 }

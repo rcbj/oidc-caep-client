@@ -506,10 +506,15 @@ export class AccountManager extends Emitter {
    * @returns {Promise<Account|undefined>}
    */
   async end(key, reason) {
+    return this.#end(key, reason);
+  }
+
+  /** `strict`: a failure to delete the tokens is thrown, and the account is left as it was. */
+  async #end(key, reason, { strict = false } = {}) {
     await this.#load();
     const a = this.#accounts.get(key);
     if (!a || (a.status !== 'signed-in' && a.status !== 'tokens-missing')) return a && { ...a };
-    const { account } = await this.#leave(key, 'ended', { revoke: false, reason });
+    const { account } = await this.#leave(key, 'ended', { revoke: false, reason, strict });
     // During its onActivate the account is not active yet; #activate sees the status when the hook returns.
     if (this.#activating !== key) await this.#afterLeaving(key);
     this.emit('ended', account, reason);
@@ -565,11 +570,24 @@ export class AccountManager extends Emitter {
     return receiver;
   }
 
+  /**
+   * One security event. Any failure to read or change the cache (a key this process does not hold yet, a
+   * key provider or store that failed) is thrown, marked `retryable`, so the receiver neither acknowledges
+   * the SET nor reports it, and the transmitter sends it again. Applying an event twice changes nothing
+   * the second time.
+   */
   async #onSignal(evt, action) {
-    await this.#load();
-    for (const a of this.accountsForSubject(evt?.subject)) {
-      if (action === 'end') await this.end(a.key, `The identity provider reported ${evt.name ?? 'a security event'}.`);
-      else await this.#tokensGone(a.key, { remove: true });
+    try {
+      await this.#load();
+      for (const a of this.list().filter((x) => subjectMatches(signalSubject(evt), this.identity(x.key)))) {
+        if (action === 'end') await this.#end(a.key, `The identity provider reported ${evt.name ?? 'a security event'}.`, { strict: true });
+        else await this.#tokensGone(a.key, { remove: true, strict: true });
+      }
+    } catch (err) {
+      const e = new OIDCClientError('The token cache could not be changed for a security event; it is left for redelivery',
+        { code: err?.code === 'cache_key_unavailable' ? 'cache_key_unavailable' : 'cache_unavailable', cause: err });
+      /** @type {any} */ (e).retryable = true;
+      throw e;
     }
   }
 
@@ -577,8 +595,9 @@ export class AccountManager extends Emitter {
    * The account's tokens are gone (a lifetime passed) or are to go (a claims change): it stays listed as
    * `tokens-missing`, so `resume()` can ask the OP for new ones.
    */
-  async #tokensGone(key, { remove = false } = {}) {
-    if (remove) await this.#tokens.delete(key).catch(() => {});
+  async #tokensGone(key, { remove = false, strict = false } = {}) {
+    if (remove && strict) await this.#tokens.delete(key);
+    else if (remove) await this.#tokens.delete(key).catch(() => {});
     let changed = false;
     await this.#mutate(() => {
       if (this.#accounts.get(key)?.status === 'signed-in') {
@@ -612,14 +631,15 @@ export class AccountManager extends Emitter {
   }
 
   /** Runs onLeave, drops the tokens and records the new status. */
-  async #leave(key, status, { revoke, reason }) {
+  async #leave(key, status, { revoke, reason, strict = false }) {
     await this.#load();
     const a = this.#mustGet(key);
     const cached = await this.#tokens.get(key);
     if (cached && this.#opts.onLeave) {
       await Promise.resolve(this.#opts.onLeave(this.get(key), { getTokenSet: (opts) => this.#tokens.getTokenSet(key, opts) })).catch(() => {});
     }
-    await this.#tokens.delete(key, { revoke }).catch(() => {});
+    if (strict) await this.#tokens.delete(key, { revoke });
+    else await this.#tokens.delete(key, { revoke }).catch(() => {});
     await this.#mutate(() => {
       this.#setStatus(key, status);
       const x = this.#accounts.get(key);
@@ -699,7 +719,9 @@ export class AccountManager extends Emitter {
   }
 
   async #read() {
-    const saved = await this.#store.getAsync(this.#storeKey);
+    // Strict: a list this process cannot read yet (written under a key it does not hold) must not be taken
+    // for an empty one, or the next #mutate would write an empty list over every account in it.
+    const saved = (await this.#store.getEntry(this.#storeKey, { strict: true }))?.value;
     this.#accounts = new Map((saved?.accounts ?? []).map((a) => [a.key, a]));
   }
 
@@ -735,4 +757,16 @@ function pick(obj, keys) {
   const out = {};
   for (const k of keys) if (obj[k] !== undefined) out[k] = obj[k];
   return out;
+}
+
+/**
+ * The subject a security event's accounts are found by. Only a CAEP session-revoked event is about one
+ * session; for every other event a complex subject's `user` is the whole account, so its `session` (and
+ * any other member) does not narrow it to one sign-in.
+ * @param {any} evt
+ */
+function signalSubject(evt) {
+  const subject = evt?.subject;
+  if (evt?.type === CAEP.SESSION_REVOKED || subject?.format !== 'complex' || !subject.user) return subject;
+  return subject.user;
 }

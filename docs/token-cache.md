@@ -44,12 +44,15 @@ Every entry a store of this library holds is an envelope:
 - The plaintext holds the value with its `version`, `createdAt` and `lastUsedAt`. `version` is also kept outside, so a store can compare-and-set without decrypting. The two must match.
 - `version` is `<generation>.<counter>`. A new entry gets a random 96-bit generation and counter 1, and each write of it raises the counter. A slot that is deleted and written again never comes back to an earlier version, whichever process wrote it. A refresh that read the entry before a sign-out and a new sign-in therefore cannot compare-and-set over the new entry.
 
-An entry whose tag does not authenticate, or that is not an envelope, is deleted and treated as no session. That covers a tampered or moved entry, and a plaintext record in a slot when a key is configured. The person signs in again. The application never has to handle an error for it.
+An entry whose tag does not authenticate, or that is not an envelope (including a value that is not canonical base64url), is deleted and treated as no session. That covers a tampered or moved entry, and a plaintext record in a slot when a key is configured. The person signs in again. The application never has to handle an error for it.
 
 Two cases keep the entry:
 
 - **An unknown `kid`** is a miss. During a rolling rotation another process may already have the key. The entry stays, and the process that knows the key still reads it.
 - **A provider that throws or rejects**, for example a key management service outage, is reported as `OIDCClientError` with code `cache_key_unavailable`. The entry is left as it is, and the next read after the provider recovers finds it.
+- **A reader with no key** finds an envelope another process sealed. It is a miss for that reader, and the entry stays.
+
+The account list is read strictly. If it is under a key this process does not hold yet, `AccountManager` throws `cache_key_unavailable` and writes nothing, so the list is never taken for an empty one and overwritten.
 
 ## Which methods encrypt
 
@@ -58,7 +61,7 @@ WebCrypto is asynchronous, so encryption is in the asynchronous methods: `getAsy
 `MemoryTokenStore` and `WebStorageTokenStore` keep their synchronous `get`, `set` and `delete`, with the same signatures and storage format as before. That path is plaintext, under the caller's own key:
 
 - `get` returns what was written through `set`. What the library wrote is encrypted. Read it with `getAsync`.
-- The first time the library reads a key that has a plaintext value, it encrypts the value into its slot and removes the plaintext. This includes a session written by the previous version of the library.
+- The first time the library reads a key that has a plaintext value, it encrypts the value into its slot, then removes the plaintext once that write has succeeded. This includes a session written by the previous version of the library.
 - `delete` removes both the plaintext value and the encrypted entry.
 - `MemoryTokenStore#keys()` returns the caller's keys as before. Keys written through `set` are taken from the map. Keys the instance encrypted or read are remembered in memory, because the map holds only their hashed slots. An entry that another instance wrote into a shared `map` is listed once this instance has read it.
 
@@ -100,7 +103,7 @@ interface CacheKeyProvider {
 | Provider | Where the key is | Used by default for |
 |---|---|---|
 | `RandomCacheKeyProvider` | Generated in memory when the store is first used. Non-extractable. Never exported or logged. Gone when the page goes. | `MemoryTokenStore`, an in-memory `TransactionStore` |
-| `IndexedDBCacheKeyProvider` | Generated once and kept in IndexedDB as a non-extractable `CryptoKey`, the same way `IndexedDBKeyStore` keeps the DPoP key. Shared by every tab of the origin. Falls back to a key in memory, silently, where IndexedDB fails. `isPersistent()` reports which. `rotate()` starts a new key and keeps the old ones readable. | `WebStorageTokenStore`, `IndexedDBTokenStore`, a sessionStorage `TransactionStore` |
+| `IndexedDBCacheKeyProvider` | Generated once and kept in IndexedDB as a non-extractable `CryptoKey`, the same way `IndexedDBKeyStore` keeps the DPoP key. Shared by every tab of the origin. Falls back to a key in memory, silently, where IndexedDB fails. `isPersistent()` reports which. `rotate()` starts a new key and keeps the old ones readable. It runs under the lock the tabs share, from the keys IndexedDB holds at that moment, so a rotation another tab made meanwhile is kept. | `WebStorageTokenStore`, `IndexedDBTokenStore`, a sessionStorage `TransactionStore` |
 | `StaticCacheKeyProvider(keys, currentKid, indexKey)` | Keys the application holds: 32-byte AES keys by id, and an index key of 32 bytes or more. | Nothing. Opt in for an application store. |
 | Your own object | For example, a key management service behind a callback. | Nothing. Opt in. |
 
@@ -119,7 +122,7 @@ const accounts = new AccountManager(client, {
 
 A store is never keyed by the raw id (an account key or a session id). The slot is `base64url(HMAC-SHA-256(indexKey, id))`, or `base64url(SHA-256(id))` for an application store without a provider. The same applies to the sign-in transactions, which are keyed by a hash of `state`, and to the names of the Web Locks a refresh takes.
 
-Upgrading changes the slot keys. The library's own stores find a session the previous version wrote under its raw key, then encrypt it into its slot. An **application-supplied** store's earlier entries are found the same way. Only a session the library cannot read back under its old key signs in once again.
+Upgrading changes the slot keys. Legacy entries are migrated only on the migration path: `MemoryTokenStore` and `WebStorageTokenStore`, whose synchronous methods write plaintext under the caller's key, and an application store with no `cacheKeyProvider`. In those, a session the previous version wrote under its raw key is found and encrypted into its slot. In a store with a key configured and no synchronous path (`IndexedDBTokenStore`, or an application store with a `cacheKeyProvider`), only what that key sealed is a session: a plaintext value under a raw key is removed, and that person signs in once again.
 
 ## Lifetimes
 
@@ -145,12 +148,14 @@ const receiver = new SSFReceiver({ transmitterIssuer, accounts, eventsRequested:
 // or: accounts.revokeOnSignals(receiver)
 ```
 
-With the receiver connected, each event acts on every account whose identity the event's subject matches. The change goes through the shared store, so every tab sees it. A subject that names a session (`complex` with `session`) matches only the account signed in with that `sid`.
+With the receiver connected, each event acts on every account whose identity the event's subject matches. The change goes through the shared store, so every tab sees it. For CAEP `session-revoked`, a subject that names a session (`complex` with `session`) matches only the account signed in with that `sid`. Every other event is about the whole account: a complex subject's `user` alone decides which accounts it names.
 
 | Event | What happens by default (`SIGNAL_REVOCATIONS`) |
 |---|---|
 | CAEP `session-revoked`; RISC `sessions-revoked`, `account-disabled`, `account-purged`, `credential-compromise` | The account is ended, and its tokens are deleted. |
 | CAEP `credential-change`, `token-claims-change`; RISC `identifier-changed` | Only the cached tokens are deleted. The account stays listed as `tokens-missing`, and `resume()` gets new tokens from the provider without a screen, while the person's session there lasts. |
+
+If the cache cannot be read or changed for an event (a key this process does not hold yet, a key provider or store that fails), the handler throws an error marked `retryable`. The receiver then neither acknowledges the SET nor reports it as an error, however often that happens, so the transmitter sends it again, and a process that can apply it will. Applying an event a second time changes nothing.
 
 To have one of the second group end the account, name it in `endOn`: `new SSFReceiver({ accounts, endOn: [CAEP.CREDENTIAL_CHANGE] })` or `accounts.revokeOnSignals(receiver, { endOn: [...] })`. The handlers run beside the application's own handlers. Pass `{ events }` to `revokeOnSignals` to choose a different set. A RISC event arrives only if the stream asked for it (`eventsRequested`).
 

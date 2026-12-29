@@ -17,6 +17,9 @@ export function fromBase64url(value) {
   const binary = atob(value.replace(/-/g, '+').replace(/_/g, '/'));
   const out = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i);
+  // Only the canonical encoding: atob() ignores the unused low bits of the last character, so "AB" and
+  // "AC" would decode alike.
+  if (base64url(out) !== value) throw new TypeError('not canonical base64url');
   return out;
 }
 
