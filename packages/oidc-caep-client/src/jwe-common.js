@@ -22,3 +22,16 @@ export function b64u(value) {
 
 /** The members of a private JWK. */
 export const PRIVATE_MEMBERS = ['d', 'p', 'q', 'dp', 'dq', 'qi', 'k', 'priv'];
+
+/** Whether every base64url member a JWK holds is strict base64url. */
+export function canonicalJwk(jwk) {
+  for (const m of ['n', 'e', 'd', 'p', 'q', 'dp', 'dq', 'qi', 'x', 'y', 'k', 'pub', 'priv']) {
+    if (jwk[m] === undefined) continue;
+    try {
+      b64u(jwk[m]);
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}

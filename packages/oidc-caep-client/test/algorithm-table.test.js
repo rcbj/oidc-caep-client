@@ -213,3 +213,62 @@ describe('both providers at once', () => {
     assert.equal(results.length, total);
   });
 });
+
+describe('base64url segments are decoded strictly', () => {
+  const ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+  // The same octets, spelled with an unused low bit set in the last character.
+  const respell = (s) => {
+    assert.notEqual(s.length % 4, 0, 'needs a segment whose last character has unused bits');
+    return s.slice(0, -1) + ALPHABET[ALPHABET.indexOf(s.at(-1)) ^ 1];
+  };
+  const verify = (v, token = v.token, jwks = v.jwks) => verifyJwt(token, createLocalJWKSet(jwks), { algorithms: [v.alg] });
+
+  for (const [name, provider] of [['ES256', 'standard'], ['ML-DSA-44', 'standard where WebCrypto has ML-DSA'], ['ES256K', 'iya'], ['SLH-DSA-SHA2-128s', 'iya']]) {
+    it(`${name} (${provider}): a signature segment spelled differently is refused`, async () => {
+      const v = jws(name);
+      await verify(v);
+      const [h, p, s] = v.token.split('.');
+      await assert.rejects(verify(v, `${h}.${p}.${respell(s)}`), (e) => e instanceof errors.JOSEError);
+    });
+  }
+
+  it('a header or payload segment spelled differently is refused, on both providers', async () => {
+    for (const [name, i] of [['ES256K', 0], ['ML-DSA-44', 0], ['ES256', 1], ['SLH-DSA-SHA2-128s', 1]]) {
+      const v = jws(name);
+      const parts = v.token.split('.');
+      parts[i] = respell(parts[i]);
+      await assert.rejects(verify(v, parts.join('.')), (e) => e instanceof errors.JWSInvalid, `${name} segment ${i}`);
+    }
+  });
+
+  it('a verification key member spelled differently is refused, on both providers', async () => {
+    for (const [name, member] of [['ES256', 'x'], ['ES256K', 'y'], ['ML-DSA-44', 'pub'], ['SLH-DSA-SHA2-128s', 'pub']]) {
+      const v = jws(name);
+      const keys = v.jwks.keys.map((k) => ({ ...k, [member]: respell(k[member]) }));
+      await assert.rejects(verify(v, v.token, { keys }), (e) => e instanceof errors.JOSEError, `${name} ${member}`);
+    }
+  });
+
+  it('a JWE segment, header member or decryption key member spelled differently fails with the one error', async () => {
+    const cases = [
+      ['RSA-OAEP-256__A256GCM', (p) => { p[4] = respell(p[4]); }],
+      ['ECDH-ES+A256KW__A256GCM', (p) => { p[1] = respell(p[1]); }],
+      ['HPKE-0', (p) => { p[3] = respell(p[3]); }],
+      ['ML-KEM-768__A256GCM', (p) => {
+        const h = JSON.parse(Buffer.from(p[0], 'base64url').toString());
+        p[0] = Buffer.from(JSON.stringify({ ...h, ek: respell(h.ek) })).toString('base64url');
+      }],
+    ];
+    for (const [name, change] of cases) {
+      const v = jwe(name);
+      const parts = v.jwe.split('.');
+      change(parts);
+      await assert.rejects(decryptCompactJwe(parts.join('.'), [v.recipient_private_jwk]), (e) => e.message === JWE_DECRYPT_FAILED, name);
+    }
+    for (const [name, member] of [['ECDH-ES__A256GCM', 'd'], ['ECDH-ES__A256GCM', 'x'], ['HPKE-10-KE__A256GCM', 'pub'], ['ML-KEM-768__A256GCM', 'priv']]) {
+      const v = jwe(name);
+      const key = { ...v.recipient_private_jwk, [member]: respell(v.recipient_private_jwk[member]) };
+      await assert.rejects(decryptCompactJwe(v.jwe, [key]), (e) => e.message === JWE_DECRYPT_FAILED, `${name} ${member}`);
+    }
+  });
+});

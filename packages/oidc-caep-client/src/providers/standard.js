@@ -25,6 +25,7 @@ import { compactDecrypt, exportJWK, generateKeyPair, importJWK, jwtVerify, SignJ
  * @param {string} token
  * @param {any} keySource a jose JWK Set function
  * @param {Record<string, any>} options jose's JWTVerifyOptions
+ * @returns {Promise<{ payload: Record<string, any>, protectedHeader: Record<string, any> }>}
  */
 export function verifyJwt(token, keySource, options) {
   return jwtVerify(token, keySource, options);

@@ -37,14 +37,18 @@ export async function verifyJwt(token, keySource, options = {}) {
   } catch (cause) {
     throw new errors.JWSInvalid('JWS Protected Header is invalid', { cause });
   }
+  // Every segment is strict base64url (RFC 7515 section 2), whichever provider verifies it.
+  decodeSegment(parts[0], 'header');
+  decodeSegment(parts[1], 'payload');
+  const signature = decodeSegment(parts[2], 'signature');
   const { alg } = header;
   // An alg the table does not have (none, HS*, anything unknown) is jose's to refuse, as it always was.
-  if (typeof alg !== 'string') return standard.verifyJwt(token, keySource, options);
+  if (typeof alg !== 'string') return viaJose(token, keySource, options);
   // ML-DSA's row is jose's where WebCrypto has ML-DSA and iya's where it does not.
   const webCrypto = algorithmRow('jws-verify', alg)?.otherwise ? await standard.webCryptoHas(alg) : false;
   // EdDSA's provider depends on the key's curve; every other alg has one provider.
   if (alg !== 'EdDSA' && providerFor('jws-verify', alg, undefined, { webCrypto }) !== 'iya') {
-    return standard.verifyJwt(token, keySource, options);
+    return viaJose(token, keySource, options);
   }
   if (options.algorithms && !options.algorithms.includes(alg)) {
     throw new errors.JOSEAlgNotAllowed('"alg" (Algorithm) Header Parameter value not allowed');
@@ -55,9 +59,8 @@ export async function verifyJwt(token, keySource, options = {}) {
   const keys = await selectKeys(keySource, header);
   const own = keys.filter((k) => providerFor('jws-verify', alg, k.crv) === 'iya');
   // EdDSA with Ed25519 keys only: jose's own path, unchanged.
-  if (!own.length) return standard.verifyJwt(token, keySource, options);
+  if (!own.length) return viaJose(token, keySource, options);
 
-  const signature = decodeSegment(parts[2], 'signature');
   const input = utf8.encode(`${parts[0]}.${parts[1]}`);
   let verified = false;
   for (const jwk of own) {
@@ -68,7 +71,7 @@ export async function verifyJwt(token, keySource, options = {}) {
   }
   if (!verified) {
     // A JWK Set holding Ed25519 and Ed448 keys for one EdDSA token: the Ed25519 ones are jose's.
-    if (own.length < keys.length) return standard.verifyJwt(token, keySource, options);
+    if (own.length < keys.length) return viaJose(token, keySource, options);
     throw new errors.JWSSignatureVerificationFailed();
   }
 
@@ -81,6 +84,44 @@ export async function verifyJwt(token, keySource, options = {}) {
   const { payload } = UnsecuredJWT.decode(`${NONE_HEADER}.${parts[1]}.`, claimOptions);
   return { payload, protectedHeader: header };
 }
+
+/**
+ * jose's jwtVerify, and then the JWK Set members it could have used: every key whose kid (when the token
+ * names one) and key type fit must hold strict base64url, as `selectKeys` requires of the keys this module
+ * uses itself. jose takes no key filter, so a set holding such a key refuses the token after the fact.
+ * @param {string} token
+ * @param {any} keySource
+ * @param {Record<string, any>} options
+ */
+async function viaJose(token, keySource, options) {
+  const result = await standard.verifyJwt(token, keySource, options);
+  const { kid } = result.protectedHeader;
+  const keys = typeof keySource?.jwks === 'function' ? (keySource.jwks()?.keys ?? []) : [];
+  const candidates = keys.filter((jwk) => jwk && typeof jwk === 'object' && (kid === undefined || jwk.kid === kid));
+  if (candidates.some((jwk) => !canonicalKeyMembers(jwk))) throw new errors.JWKInvalid('A JWK member is not strict base64url');
+  return result;
+}
+
+/**
+ * Whether every base64url member of a JWK is strict base64url (no padding, nothing outside the alphabet,
+ * no unused bits set).
+ * @param {Record<string, any>} jwk
+ */
+function canonicalKeyMembers(jwk) {
+  for (const m of KEY_MEMBERS) {
+    const v = jwk[m];
+    if (v === undefined) continue;
+    if (typeof v !== 'string' || !/^[A-Za-z0-9_-]*$/.test(v) || v.length % 4 === 1) return false;
+    try {
+      if (base64url.encode(base64url.decode(v)) !== v) return false;
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+const KEY_MEMBERS = ['n', 'e', 'd', 'p', 'q', 'dp', 'dq', 'qi', 'x', 'y', 'k', 'pub', 'priv'];
 
 /** @param {string} typ */
 function normalizeTyp(typ) {
@@ -131,6 +172,7 @@ async function selectKeys(keySource, header) {
   /** @param {Record<string, any>} jwk */
   const usable = (jwk) => jwk && typeof jwk === 'object'
     && keyFitsAlg(jwk, alg)
+    && canonicalKeyMembers(jwk)
     && (kid === undefined || jwk.kid === kid)
     && (jwk.use === undefined || jwk.use === 'sig')
     && (jwk.key_ops === undefined || (Array.isArray(jwk.key_ops) && jwk.key_ops.includes('verify')));

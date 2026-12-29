@@ -27,7 +27,7 @@
 
 import { algorithmsFor, providerFor } from './algorithm-table.js';
 import { ValidationError } from './errors.js';
-import { b64u, failed, JWE_DECRYPT_FAILED, PRIVATE_MEMBERS, refuse } from './jwe-common.js';
+import { b64u, canonicalJwk, failed, JWE_DECRYPT_FAILED, PRIVATE_MEMBERS, refuse } from './jwe-common.js';
 import * as iya from './providers/iya/jwe.js';
 import * as standard from './providers/standard.js';
 import { base64url } from './util.js';
@@ -83,6 +83,8 @@ export const PQ_JWE_ALGS = Object.freeze(SUPPORTED_JWE_ALGS.filter((a) => a.star
 /** Whether a JWK is the key type a JWE alg needs. */
 function keyFits(alg, jwk) {
   if (!jwk || typeof jwk !== 'object') return false;
+  // Every key member is strict base64url, whichever provider will use the key.
+  if (!canonicalJwk(jwk)) return false;
   if (jwk.use !== undefined && jwk.use !== 'enc') return false;
   if (RSA_ALGS[alg]) return jwk.kty === 'RSA' && (jwk.alg === undefined || jwk.alg === alg);
   if (alg === 'ECDH-ES' || ECDH_KW[alg]) {
@@ -293,6 +295,7 @@ export async function checkEncryptionKey(jwk) {
   const bad = (message) => new ValidationError(message, { code: 'invalid_encryption_key' });
   if (!jwk || typeof jwk !== 'object') throw bad(`${name} is not a JWK`);
   if (jwk.use !== undefined && jwk.use !== 'enc') throw bad(`${name} has use ${String(jwk.use)}, not enc`);
+  if (!canonicalJwk(jwk)) throw bad(`${name} has a member that is not strict base64url`);
   try {
     if (jwk.kty === 'RSA') {
       const bits = rsaBits(b64u(jwk.n));
