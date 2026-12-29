@@ -6,7 +6,7 @@ import { base64url, errors } from 'jose';
  * and trimmed to the rows still routed here:
  *
  * - ES256K (RFC 8812) and `EdDSA` with an Ed448 key (RFC 8037) with @noble/curves;
- * - ML-DSA-44/65/87 (FIPS 204, RFC 9964 AKP keys) where the runtime's WebCrypto has no ML-DSA, and
+ * - ML-DSA-44/65/87 (FIPS 204, RFC 9964 AKP keys; WebCrypto ML-DSA is still flagged experimental), and
  *   SLH-DSA-SHA2-128s / SLH-DSA-SHAKE-128s (FIPS 205), pure, empty context, with @noble/post-quantum;
  * - the composite ML-DSA algorithms of draft-ietf-jose-pq-composite-sigs (-07, and the two -03 kept), whose
  *   ML-DSA half uses @noble/post-quantum and whose ECDSA P-256/P-384 or Ed25519 half uses WebCrypto (Ed448 uses

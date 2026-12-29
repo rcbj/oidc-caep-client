@@ -2,12 +2,13 @@
 // library's own code (`iya`) and what has to ship before it moves to jose, the rows on both sides proved
 // through the route the table names, and both providers running at once.
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { generateKeyPairSync } from 'node:crypto';
 import { readdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, it } from 'node:test';
-import { createLocalJWKSet, CompactEncrypt, importJWK, base64url, errors } from 'jose';
+import { createLocalJWKSet, CompactEncrypt, importJWK, base64url, errors, jwtVerify as joseVerify } from 'jose';
 import { ALGORITHM_TABLE, algorithmsFor, providerFor } from '../src/algorithm-table.js';
 import { ASYMMETRIC_JWS_ALGS } from '../src/algs.js';
 import { DPOP_ALGS } from '../src/dpop.js';
@@ -30,9 +31,9 @@ const jwe = (name) => JSON.parse(readFileSync(join(jweDir, `${name}.json`), 'utf
  * fails until both are done, so the switch cannot happen by accident or be half done.
  */
 const SECP256K1 = 'none announced: jose 6 does only what WebCrypto offers, and WebCrypto has no secp256k1';
-const X25519 = 'jose 6.3 already decrypts X25519 ECDH-ES through WebCrypto; this fallback goes when every supported browser has WebCrypto X25519 (Chromium 133+, and the Firefox and Safari releases that have it)';
+const X25519 = 'jose 6.3 already decrypts X25519 ECDH-ES through WebCrypto; this fallback goes when every supported browser has WebCrypto X25519 (Chrome and Edge 133, Firefox 130, Safari 17)';
 const ED448 = 'none announced: jose 6 dropped Ed448 and X448 because browsers\' WebCrypto lacks them; moves when they ship there';
-const ML_DSA = 'jose 6.3 already verifies ML-DSA (AKP keys) through WebCrypto; this fallback goes when every supported browser has WebCrypto ML-DSA';
+const ML_DSA = 'Node and the browsers mark WebCrypto ML-DSA stable (none announced as of 2026-12-29)';
 const ML_DSA_SIGN = 'jose 6.3 signs ML-DSA with a WebCrypto key; moves when every supported browser has WebCrypto ML-DSA (the DPoP key then becomes non-extractable)';
 const SLH_DSA = 'none announced: needs a JOSE registration for SLH-DSA and WebCrypto SLH-DSA';
 const COMPOSITE = 'none announced: waits for draft-ietf-jose-pq-composite-sigs to become an RFC';
@@ -87,7 +88,7 @@ describe('the algorithm table', () => {
     }
   });
 
-  it('chooses by curve where the curve decides, and ML-DSA by what WebCrypto has', async () => {
+  it('chooses by curve where the curve decides, and X25519 by what WebCrypto has', async () => {
     assert.equal(providerFor('jws-verify', 'EdDSA', 'Ed25519'), 'standard');
     assert.equal(providerFor('jws-verify', 'EdDSA', 'Ed448'), 'iya');
     for (const crv of ['P-256', 'P-384', 'P-521']) assert.equal(providerFor('jwe-alg', 'ECDH-ES+A256KW', crv), 'standard');
@@ -96,15 +97,15 @@ describe('the algorithm table', () => {
     assert.equal(providerFor('jwe-alg', 'ECDH-ES', 'X448'), 'iya');
     assert.equal(providerFor('jwe-alg', 'RSA-OAEP-256'), 'standard');
     assert.equal(providerFor('jwe-alg', 'HPKE-0', 'P-256'), 'iya');
-    assert.equal(providerFor('jws-verify', 'ML-DSA-65', undefined, { webCrypto: true }), 'standard');
-    assert.equal(providerFor('jws-verify', 'ML-DSA-65', undefined, { webCrypto: false }), 'iya');
+    assert.equal(providerFor('jws-verify', 'ML-DSA-65', undefined, { webCrypto: true }), 'iya');
     assert.equal(providerFor('jws-verify', 'HS256'), undefined);
     assert.equal(providerFor('jwe-alg', 'RSA1_5'), undefined);
-    assert.equal(await webCryptoHas('RS256'), false, 'only ML-DSA is probed');
+    assert.equal(await webCryptoHas('RS256'), false, 'only X25519 is probed');
+    assert.equal(await webCryptoHas('ML-DSA-65'), false, 'ML-DSA is never probed');
   });
 });
 
-describe('the iya ML-DSA fallback (what a browser without WebCrypto ML-DSA runs)', () => {
+describe('ML-DSA through the library\'s own code', () => {
   for (const alg of ['ML-DSA-44', 'ML-DSA-65', 'ML-DSA-87']) {
     it(`${alg}: verifies the iya-sts vector, refuses the altered ones`, async () => {
       for (const [name, ok] of [[alg, true], [`${alg}--payload-altered`, false], [`${alg}--sig-flipped`, false], [`${alg}--wrong-key`, false]]) {
@@ -115,6 +116,31 @@ describe('the iya ML-DSA fallback (what a browser without WebCrypto ML-DSA runs)
       }
     });
   }
+});
+
+describe('ML-DSA on jose (the checklist item: it moves when WebCrypto ML-DSA is stable)', () => {
+  // jose 6.3 verifies iya-sts's ML-DSA vectors through WebCrypto where the runtime has it. The library does
+  // not route ML-DSA there while Node.js flags WebCrypto ML-DSA experimental; this test keeps the move one
+  // row away, and is the only place in the suite that asks WebCrypto for ML-DSA.
+  for (const alg of ['ML-DSA-44', 'ML-DSA-65', 'ML-DSA-87']) {
+    it(`${alg}: jose verifies the vector and refuses the altered ones`, async () => {
+      const v = jws(alg);
+      const { payload } = await joseVerify(v.token, createLocalJWKSet(v.jwks), { algorithms: [alg] });
+      assert.equal(payload.jti, v.payload.jti);
+      for (const bad of ['payload-altered', 'sig-flipped', 'wrong-key']) {
+        const w = jws(`${alg}--${bad}`);
+        await assert.rejects(joseVerify(w.token, createLocalJWKSet(w.jwks), { algorithms: [alg] }), (e) => e instanceof errors.JOSEError, bad);
+      }
+    });
+  }
+});
+
+describe('ML-DSA through the library raises no experimental-feature warning', () => {
+  it('verifies every ML-DSA vector in a fresh process that fails on any ExperimentalWarning', () => {
+    const child = spawnSync(process.execPath, [join(here, 'support', 'ml-dsa-no-warning.mjs')], { encoding: 'utf8' });
+    assert.equal(child.status, 0, `${child.stdout}${child.stderr}`);
+    assert.match(child.stdout, /verified 3 ML-DSA vectors, no warning/);
+  });
 });
 
 describe('ECDH-ES on the curves iya-sts sends none of', () => {
@@ -252,7 +278,7 @@ describe('base64url segments are decoded strictly', () => {
   };
   const verify = (v, token = v.token, jwks = v.jwks) => verifyJwt(token, createLocalJWKSet(jwks), { algorithms: [v.alg] });
 
-  for (const [name, provider] of [['ES256', 'standard'], ['ML-DSA-44', 'standard where WebCrypto has ML-DSA'], ['ES256K', 'iya'], ['SLH-DSA-SHA2-128s', 'iya']]) {
+  for (const [name, provider] of [['ES256', 'standard'], ['ML-DSA-44', 'iya'], ['ES256K', 'iya'], ['SLH-DSA-SHA2-128s', 'iya']]) {
     it(`${name} (${provider}): a signature segment spelled differently is refused`, async () => {
       const v = jws(name);
       await verify(v);

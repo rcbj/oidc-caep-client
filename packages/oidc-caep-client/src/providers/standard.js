@@ -94,27 +94,24 @@ export function exportKey(key) {
 
 /**
  * Whether this runtime's WebCrypto has an algorithm jose does only through it and that not every
- * supported browser offers (ML-DSA, X25519). Asked
- * once per algorithm and remembered for the life of the page: the promise is stored before it settles, so
- * concurrent first calls share one probe. The probe imports a public key (for ML-DSA any octets of the
- * right length are one), which costs no key generation, signature or key agreement.
+ * supported browser offers: X25519 (Chrome and Edge 133, Firefox 130, Safari 17). Asked once per algorithm and remembered for the life of the page: the promise is stored before it settles, so
+ * concurrent first calls share one probe. The probe imports a public key, which costs no key generation
+ * or key agreement.
  * @param {string} alg
  * @returns {Promise<boolean>}
  */
 export function webCryptoHas(alg) {
   let known = PROBES.get(alg);
   if (!known) {
-    const size = ML_DSA_PUBLIC[alg];
     if (alg === 'X25519') {
       // The X25519 base point (u = 9) as a public key: an import costs no key agreement.
       const u = new Uint8Array(32);
       u[0] = 9;
       known = globalThis.crypto.subtle.importKey('raw', u, { name: 'X25519' }, false, []).then(() => true, () => false);
     } else {
-      known = size === undefined
-        ? Promise.resolve(false)
-        : globalThis.crypto.subtle.importKey('raw-public', new Uint8Array(size), { name: alg }, false, ['verify'])
-          .then(() => true, () => false);
+      // Nothing else is probed. ML-DSA in particular is not: Node.js flags WebCrypto ML-DSA experimental
+      // (even an import warns), so its rows are this library's own and WebCrypto is never asked.
+      known = Promise.resolve(false);
     }
     PROBES.set(alg, known);
   }
@@ -133,6 +130,5 @@ export function setWebCryptoAnswerForTests(alg, answer) {
   else PROBES.set(alg, Promise.resolve(answer));
 }
 
-const ML_DSA_PUBLIC = /** @type {Record<string, number>} */ ({ 'ML-DSA-44': 1312, 'ML-DSA-65': 1952, 'ML-DSA-87': 2592 });
 /** @type {Map<string, Promise<boolean>>} */
 const PROBES = new Map();

@@ -7,8 +7,7 @@ import * as standard from './providers/standard.js';
  * JWT verification for every algorithm in `ASYMMETRIC_JWS_ALGS`: the wrapper above the two JOSE providers.
  *
  * The provider of each algorithm is its row in `src/algorithm-table.js`. A `standard` row goes to jose's
- * `jwtVerify` unchanged (RS*, PS*, ES256/384/512, `Ed25519`, `EdDSA` with an Ed25519 key, and ML-DSA where the
- * runtime's WebCrypto has it), so jose parses the header, refuses `crit`, applies the allow-list, chooses the
+ * `jwtVerify` unchanged (RS*, PS*, ES256/384/512, `Ed25519`, `EdDSA` with an Ed25519 key), so jose parses the header, refuses `crit`, applies the allow-list, chooses the
  * key and checks the claims. jose has no plugin interface, so an `iya` row is dispatched here, on the
  * protected header's `alg`, before jose is called: this module parses and refuses as jose would, chooses the
  * key from the JWK Set, has `src/providers/iya/jws.js` check the signature, and then lets jose check the
@@ -44,7 +43,7 @@ export async function verifyJwt(token, keySource, options = {}) {
   const { alg } = header;
   // An alg the table does not have (none, HS*, anything unknown) is jose's to refuse, as it always was.
   if (typeof alg !== 'string') return viaJose(token, keySource, options);
-  // ML-DSA's row is jose's where WebCrypto has ML-DSA and iya's where it does not.
+  // A row with a fallback is jose's where WebCrypto has the algorithm (no JWS row has one today).
   const webCrypto = algorithmRow('jws-verify', alg)?.otherwise ? await standard.webCryptoHas(alg) : false;
   // EdDSA's provider depends on the key's curve; every other alg has one provider.
   if (alg !== 'EdDSA' && providerFor('jws-verify', alg, undefined, { webCrypto }) !== 'iya') {
