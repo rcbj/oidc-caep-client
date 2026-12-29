@@ -2332,27 +2332,31 @@ describe('token cache with a provider: lifetimes, refresh races, signals, DPoP m
       assert.equal(a.get(dave.account.key).status, 'ended');
     });
 
-    it('an event applied late from the retry list ends only what was signed in at or before its iat', async () => {
+    it('an event applied late from the retry list ends only what was signed in at or before its iat, within retryClockSkewMs', async () => {
       const client = await newClient();
-      const before = await tab(client, new MemoryTokenStore());
-      const old = await add(before, 'dave');
-      await new Promise((r) => setTimeout(r, 5));
-      const iat = Date.now() / 1000;
-      await new Promise((r) => setTimeout(r, 5));
-      const after = await tab(client, new MemoryTokenStore());
-      const fresh = await add(after, 'dave'); // a new sign-in after the event was issued
-      for (const m of [before, after]) {
+      /** Signs dave in on a store of its own, and delivers the event late, `afterIat` ms after the sign-in. */
+      const lateEvent = async (afterIat, opts = {}) => {
+        const store = new MemoryTokenStore();
+        const m = await tab(client, store, opts);
+        const signedIn = await add(m, 'dave');
+        const { createdAt } = await store.getEntry(signedIn.account.key);
         const rr = fakeReceiver();
         m.revokeOnSignals(rr);
-        await rr.deliver(RISC.ACCOUNT_DISABLED, Subject.issSub(op.issuer, 'dave'), { iat, deferred: true });
-      }
-      assert.equal(before.get(old.account.key).status, 'ended', 'the old sign-in is ended');
-      assert.equal(after.get(fresh.account.key).status, 'signed-in', 'the new sign-in survives');
-      // On time (not deferred), the event acts as before.
+        await rr.deliver(RISC.ACCOUNT_DISABLED, Subject.issSub(op.issuer, 'dave'), { iat: (createdAt - afterIat) / 1000, deferred: true });
+        return m.get(signedIn.account.key).status;
+      };
+      assert.equal(await lateEvent(-1000), 'ended', 'signed in before the iat: ended');
+      assert.equal(await lateEvent(30_000), 'ended', 'signed in 30 s after the iat: within the default 60 s, ended');
+      assert.equal(await lateEvent(90_000), 'signed-in', 'signed in 90 s after the iat: survives');
+      assert.equal(await lateEvent(30_000, { retryClockSkewMs: 0 }), 'signed-in', 'with no tolerance, 30 s after survives');
+      assert.throws(() => new AccountManager(client, { retryClockSkewMs: -1 }), /retryClockSkewMs/);
+      // On time (not deferred), the event acts as before, whenever the sign-in was.
+      const m = await tab(client, new MemoryTokenStore());
+      const fresh = await add(m, 'dave');
       const rr = fakeReceiver();
-      after.revokeOnSignals(rr);
-      await rr.deliver(RISC.ACCOUNT_DISABLED, Subject.issSub(op.issuer, 'dave'), { iat });
-      assert.equal(after.get(fresh.account.key).status, 'ended');
+      m.revokeOnSignals(rr);
+      await rr.deliver(RISC.ACCOUNT_DISABLED, Subject.issSub(op.issuer, 'dave'), { iat: Date.now() / 1000 - 3600 });
+      assert.equal(m.get(fresh.account.key).status, 'ended');
     });
 
     it('a key provider that fails while an event is applied leaves the account and the event for redelivery', async () => {

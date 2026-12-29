@@ -101,6 +101,10 @@ export const SIGNAL_REVOCATIONS = Object.freeze({
  * @property {number} [idleTimeout]       Milliseconds an account's tokens may go unused. Default 24 h; 0: no limit.
  * @property {number} [absoluteLifetime]  Milliseconds an account's tokens may be kept after sign-in, across
  *           refreshes. Default 30 days; 0: no limit.
+ * @property {number} [retryClockSkewMs]  When a security event is applied late, from the receiver's retry
+ *           list, it also acts on accounts whose tokens were created up to this long after the SET's `iat`:
+ *           the transmitter's clock and this browser's can differ, and signing a new sign-in out once more is
+ *           the safer error than missing a revocation. Default 60000; 0: no tolerance.
  */
 
 /**
@@ -148,6 +152,7 @@ export class AccountManager extends Emitter {
   constructor(client, {
     store, tabStore, storeKey = 'accounts', refreshSkewSec = 60, maxAccounts = 10, rememberSignedOutDays = 30,
     loginHint, onActivate, onDeactivate, onLeave, broadcast = true, cacheKeyProvider, idleTimeout, absoluteLifetime,
+    retryClockSkewMs = 60_000,
   } = {}) {
     super();
     this.#client = client;
@@ -164,8 +169,9 @@ export class AccountManager extends Emitter {
     this.#tabStore = asSealedStore(tabStore ?? (globalThis.sessionStorage ? new WebStorageTokenStore({ prefix: 'oidc-caep-client:tab:' }) : new MemoryTokenStore()),
       { cacheKeyProvider, namespace: `tab:${storeKey}` });
     this.#storeKey = storeKey;
+    if (!Number.isFinite(retryClockSkewMs) || retryClockSkewMs < 0) throw new TypeError('retryClockSkewMs must be 0 or more');
     this.#opts = {
-      maxAccounts, rememberSignedOutDays, refreshSkewSec, onActivate, onDeactivate, onLeave,
+      maxAccounts, rememberSignedOutDays, refreshSkewSec, onActivate, onDeactivate, onLeave, retryClockSkewMs,
       loginHint: loginHint ?? ((a) => a.preferred_username ?? a.email),
     };
     this.#tokens = new TokenManager(client, { store: this.#store, refreshSkewSec, idleTimeout, absoluteLifetime });
@@ -581,10 +587,10 @@ export class AccountManager extends Emitter {
       await this.#load();
       for (const a of this.list().filter((x) => subjectMatches(signalSubject(evt), this.identity(x.key)))) {
         // Applied late, from the receiver's retry list: a sign-in after the SET was issued is not what it
-        // is about, so tokens created after its iat are left alone.
+        // is about, so tokens created after its iat (plus retryClockSkewMs) are left alone.
         if (evt?.deferred && Number.isFinite(evt.iat)) {
           const entry = await this.#store.getEntry(a.key, { strict: true });
-          if (entry && entry.createdAt > evt.iat * 1000) continue;
+          if (entry && entry.createdAt > evt.iat * 1000 + this.#opts.retryClockSkewMs) continue;
         }
         if (action === 'end') await this.#end(a.key, `The identity provider reported ${evt.name ?? 'a security event'}.`, { strict: true });
         else await this.#tokensGone(a.key, { remove: true, strict: true });
