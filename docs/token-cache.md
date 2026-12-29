@@ -16,7 +16,7 @@ What is cached does not change. The ID token, its validated claims and the refre
 |---|---|---|
 | Encryption of `MemoryTokenStore` entries (AES-256-GCM) | **On** for what the library stores. The store generates a random non-extractable key in memory, and every client and manager over that store shares it. | `cacheKeyProvider` on the store |
 | Encryption of `WebStorageTokenStore` and `IndexedDBTokenStore` entries | **On.** A non-extractable key kept in IndexedDB. Where IndexedDB is missing or fails, the key is in memory instead, with no error and no warning. | `cacheKeyProvider` on the store |
-| Encryption of sign-in transactions (`TransactionStore`) | **On** in memory (a key in memory), and in sessionStorage where IndexedDB works (the IndexedDB key). Where IndexedDB does not work, a sessionStorage transaction is kept in plaintext, as before. A key in memory would not survive the redirect to the provider, and the sign-in could not complete. | `cacheKeyProvider` (`null`: plaintext) |
+| Encryption of sign-in transactions (`TransactionStore`) | **On** in memory (a key in memory), and in sessionStorage where IndexedDB works (the IndexedDB key). Where IndexedDB does not work, a sessionStorage transaction is kept in plaintext, as before. A key in memory would not survive the redirect to the provider, and the sign-in could not complete. | `cacheKeyProvider` (`null`: plaintext). See [When sign-in transactions are not encrypted](#when-sign-in-transactions-are-not-encrypted). |
 | Encryption of an application-supplied store | **Off.** Entries are plaintext records, and one console warning per page names `cacheKeyProvider`. | `cacheKeyProvider` on `TokenManager` or `AccountManager` |
 | Hashed slot keys | **On.** HMAC-SHA-256 with the provider's index key, or SHA-256 without a provider. | — |
 | Synchronous `get`/`set`/`delete` of `MemoryTokenStore` and `WebStorageTokenStore`, and `TransactionStore#set`/`#take` | **Unchanged**: synchronous and plaintext, under the caller's key. See [Which methods encrypt](#which-methods-encrypt). | — |
@@ -65,6 +65,23 @@ WebCrypto is asynchronous, so encryption is in the asynchronous methods: `getAsy
 `IndexedDBTokenStore` and an application store wrapped by the library were asynchronous already, so their `get`, `set` and `delete` are the encrypted path.
 
 `TransactionStore#set` and `#take` stay synchronous and plaintext, under `state`. The client uses `setAsync` and `takeAsync`, which encrypt. `takeAsync` also finds a transaction that `set` kept. An application `transactionStore` with only `set` and `take` still works.
+
+### When sign-in transactions are not encrypted
+
+A `TransactionStore` in sessionStorage is not encrypted, the same as before this version, in two cases:
+
+- **IndexedDB is missing or fails in the browser.** Examples are some private-browsing modes, a blocked or full IndexedDB, and an embedded web view without it.
+- **Under Node.js**, or in any other runtime that has sessionStorage (or a `storage` given to the store) but no IndexedDB.
+
+**Why:** a transaction is written before the browser goes to the provider and read when it comes back. That redirect unloads the page. A key held only in memory goes with the page, so the callback could not decrypt the transaction, and the sign-in could never complete. In these cases the library keeps the transaction readable, so that the sign-in still works. The transaction still lives only in sessionStorage, under a SHA-256 hash of `state`, and is removed when it is used.
+
+**How to have them encrypted:** give the `TransactionStore` a `cacheKeyProvider` whose key survives the redirect. Examples are a `StaticCacheKeyProvider` whose keys the application keeps across page loads, or a callback provider backed by the application's own key service:
+
+```js
+new OIDCClient({ ..., transactionStore: new TransactionStore({ cacheKeyProvider: myProvider }) });
+```
+
+A `TransactionStore` without `storage` (in memory) is always encrypted with a key held in memory, because its transactions never leave the page.
 
 The key encrypts what is stored. Script running in the page can still ask the key to decrypt while the page is open, because it is the page's key. Encryption keeps tokens out of storage dumps, heap snapshots of the memory store, and copies of the browser profile. For tokens that are useless to anyone who steals them, also turn on DPoP.
 
