@@ -155,7 +155,11 @@ With the receiver connected, each event acts on every account whose identity the
 | CAEP `session-revoked`; RISC `sessions-revoked`, `account-disabled`, `account-purged`, `credential-compromise` | The account is ended, and its tokens are deleted. |
 | CAEP `credential-change`, `token-claims-change`; RISC `identifier-changed` | Only the cached tokens are deleted. The account stays listed as `tokens-missing`, and `resume()` gets new tokens from the provider without a screen, while the person's session there lasts. |
 
-If the cache cannot be read or changed for an event (a key this process does not hold yet, a key provider or store that fails), the handler throws an error marked `retryable`. The receiver then neither acknowledges the SET nor reports it as an error, however often that happens, so the transmitter sends it again, and a process that can apply it will. Applying an event a second time changes nothing.
+If the cache cannot be read or changed for an event (a key this process does not hold yet, a key provider or store that fails), the handler throws an error marked `retryable`. Applying an event a second time changes nothing. The receiver then handles the SET as follows:
+
+- **Within `retryWindowMs` of the first such failure** (default 15 minutes), the SET is neither acknowledged nor reported, so the transmitter sends it again, maybe to a process that can apply it. These attempts do not count against `maxDeliveryAttempts`, and are not logged one by one.
+- **After the window**, the SET is refused in `setErrs` (`invalid_request`), so the transmitter stops sending it. The event and the handlers that failed are kept on a list in memory, never in storage. They are run again at the start of every later poll and `receiveSet()`, and each one leaves the list when it succeeds. The list holds `retryListSize` events (default 1000), and the oldest is dropped. `deferredCount` says how many are waiting.
+- The receiver logs this once per SET, through `onError`, with code `event_deferred` and a fixed message that names no subject and no identifier.
 
 To have one of the second group end the account, name it in `endOn`: `new SSFReceiver({ accounts, endOn: [CAEP.CREDENTIAL_CHANGE] })` or `accounts.revokeOnSignals(receiver, { endOn: [...] })`. The handlers run beside the application's own handlers. Pass `{ events }` to `revokeOnSignals` to choose a different set. A RISC event arrives only if the stream asked for it (`eventsRequested`).
 

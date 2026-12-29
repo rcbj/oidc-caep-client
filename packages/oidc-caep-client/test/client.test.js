@@ -1240,6 +1240,83 @@ describe('SSF / CAEP receiver (poll)', () => {
     await r.stop();
   });
 
+  describe('a SET whose cache change keeps failing (retryWindowMs)', () => {
+    const notYet = () => Object.assign(new Error('key not held yet'), { retryable: true, code: 'cache_key_unavailable' });
+
+    it('stays unacknowledged and unreported within the window, then is refused and applied again here', async () => {
+      let t = 1_000_000;
+      let ready = false;
+      const applied = [];
+      const errors = [];
+      const r = await receiver({ pollIntervalMs: 60_000, now: () => t });
+      r.onSessionRevoked((e) => {
+        if (!ready) throw notYet();
+        applied.push(e.type);
+      }).onError((err) => errors.push(err.code));
+      await r.start();
+      await settle();
+      const s = stream(r);
+      s.queue.set('j1', await op.makeSet(s, CAEP.SESSION_REVOKED, {}, alice()));
+      await r.poll();
+      t += 14 * 60_000;
+      await r.poll();
+      assert.equal(s.queue.size, 1, '(1) within the window: not acknowledged');
+      assert.equal(s.errs, undefined, '(1) and not reported');
+      assert.equal(r.deferredCount, 0);
+      t += 60_000;
+      await r.poll(); // the window has passed: refused, and listed here
+      assert.equal(r.deferredCount, 1, '(2) on the retry list');
+      await r.poll(); // sends the setErrs
+      assert.equal(s.errs?.j1?.err, 'invalid_request', '(2) refused in setErrs');
+      assert.equal(s.queue.size, 0);
+      assert.deepEqual(errors, ['event_deferred'], '(5) logged once, with a fixed code');
+      ready = true;
+      await r.poll();
+      assert.deepEqual(applied, [CAEP.SESSION_REVOKED], '(3) applied again once it can be');
+      assert.equal(r.deferredCount, 0, '(3) and the list is empty');
+      await r.stop();
+    });
+
+    it('the log is fixed text, with no subject or identifier, and appears once', async () => {
+      let t = 0;
+      const lines = [];
+      const original = console.error;
+      console.error = (...args) => lines.push(args.join(' '));
+      try {
+        const r = await receiver({ pollIntervalMs: 60_000, now: () => t, retryWindowMs: 10 });
+        r.onSessionRevoked(() => { throw notYet(); });
+        await r.start();
+        await settle();
+        const s = stream(r);
+        s.queue.set('jti-secretive', await op.makeSet(s, CAEP.SESSION_REVOKED, {}, alice()));
+        for (let i = 0; i < 4; i++) {
+          await r.poll();
+          t += 20;
+        }
+        await r.stop();
+      } finally {
+        console.error = original;
+      }
+      const deferred = lines.filter((l) => l.includes('could not be applied'));
+      assert.equal(deferred.length, 1, lines.join('\n'));
+      assert.ok(!deferred[0].includes('jti-secretive') && !deferred[0].includes('alice'));
+      assert.equal(lines.filter((l) => l.includes('key not held yet')).length, 0, 'the retryable failures are not logged one by one');
+    });
+
+    it('the retry list is bounded, the oldest dropped', async () => {
+      let t = 0;
+      const r = await receiver({ pollIntervalMs: 60_000, now: () => t, retryWindowMs: 0, retryListSize: 2 });
+      r.onSessionRevoked(() => { throw notYet(); }).onError(() => {});
+      await r.start();
+      await settle();
+      const s = stream(r);
+      for (const j of ['a', 'b', 'c']) s.queue.set(j, await op.makeSet(s, CAEP.SESSION_REVOKED, {}, alice()));
+      await r.poll();
+      assert.equal(r.deferredCount, 2);
+      await r.stop();
+    });
+  });
+
   it('reports a handler failure on the console when no onError is registered', async () => {
     const lines = [];
     const original = console.error;
