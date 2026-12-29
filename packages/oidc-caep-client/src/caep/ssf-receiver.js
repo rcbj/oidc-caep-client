@@ -142,6 +142,11 @@ const SSF_URL_MEMBERS = ['jwks_uri', 'configuration_endpoint', 'status_endpoint'
  * @property {number} [httpTimeoutMs]
  * @property {typeof fetch} [fetch]
  * @property {Partial<Record<keyof typeof NAMED_HANDLERS, SecurityEventHandler>> & { unauthorized?: SSFUnauthorizedHandler }} [handlers]
+ * @property {{ revokeOnSignals: (receiver: SSFReceiver) => unknown }} [accounts]  An `AccountManager` whose cache
+ *           this receiver acts on: the accounts an event names are ended (or their tokens deleted) on CAEP
+ *           session-revoked, credential-change and token-claims-change, and on RISC sessions-revoked,
+ *           account-disabled, account-purged, credential-compromise and identifier-changed
+ *           (`AccountManager#revokeOnSignals`). Default none: the receiver changes no cache by itself.
  * @property {SecurityEventHandler|null} [onEventReceived]  Your logic for every accepted event: called
  *           once per event, before the typed handlers, and awaited. Default `logEventReceived`, which
  *           prints the event to the console. `null` turns it off. A throw goes to `onError` with
@@ -223,6 +228,7 @@ export class SSFReceiver {
       else if (NAMED_HANDLERS[name]) this.onEvent(NAMED_HANDLERS[name], fn);
       else throw new TypeError(`Unknown handler "${name}"`);
     }
+    if (this.#cfg.accounts) this.#cfg.accounts.revokeOnSignals(this);
   }
 
   // ---------------------------------------------------------------------------

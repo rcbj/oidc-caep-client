@@ -1,4 +1,5 @@
 import { OAuthError, OIDCClientError } from './errors.js';
+import { redactSecrets } from './util.js';
 
 /**
  * Thin fetch wrapper with timeout and consistent error handling.
@@ -30,12 +31,12 @@ export async function readJson(res, ErrorClass = OIDCClientError) {
   }
   if (!res.ok) {
     if (body && typeof body.error === 'string') {
-      throw new OAuthError({ ...body, status: res.status, response: body });
+      throw new OAuthError({ ...body, status: res.status, response: redactSecrets(body) });
     }
     throw new ErrorClass(`HTTP ${res.status} from ${res.url}${text ? `: ${text.slice(0, 200)}` : ''}`, {
       code: 'http_error',
       status: res.status,
-      response: body ?? text,
+      response: body !== undefined ? redactSecrets(body) : text,
     });
   }
   return body;

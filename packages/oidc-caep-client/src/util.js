@@ -11,6 +11,33 @@ export function base64url(bytes) {
   return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
+/** Bytes of a base64url string (padding optional). Throws on anything that is not base64url. */
+export function fromBase64url(value) {
+  if (typeof value !== 'string' || !/^[A-Za-z0-9_-]*$/.test(value)) throw new TypeError('not base64url');
+  const binary = atob(value.replace(/-/g, '+').replace(/_/g, '/'));
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i);
+  return out;
+}
+
+const SECRET_MEMBERS = new Set(['client_secret', 'registration_access_token', 'access_token', 'refresh_token', 'id_token']);
+
+/**
+ * A copy of a response object with every secret member replaced by "[redacted]", for an error to carry:
+ * an error is logged and reported, and must never hold a secret or a token.
+ * @param {unknown} value
+ * @returns {unknown}
+ */
+export function redactSecrets(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+  return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, SECRET_MEMBERS.has(k) && v !== undefined ? '[redacted]' : v]));
+}
+
+/** UTF-8 bytes of a string. */
+export function utf8(value) {
+  return encoder.encode(value);
+}
+
 /** A cryptographically random base64url string (default 256 bits). */
 export function randomToken(bytes = 32) {
   return base64url(crypto.getRandomValues(new Uint8Array(bytes)));

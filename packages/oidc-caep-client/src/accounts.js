@@ -1,6 +1,7 @@
+import { CAEP, RISC } from './caep/constants.js';
 import { subjectMatches } from './caep/subjects.js';
 import { OAuthError, OIDCClientError } from './errors.js';
-import { IndexedDBTokenStore, MemoryTokenStore, WebStorageTokenStore } from './stores.js';
+import { asSealedStore, IndexedDBTokenStore, MemoryTokenStore, WebStorageTokenStore } from './stores.js';
 import { TokenManager } from './token-manager.js';
 import { base64url, digest, Emitter, withLock } from './util.js';
 
@@ -23,6 +24,24 @@ export const INTERACTION_REQUIRED = Object.freeze(['login_required', 'interactio
 export function needsInteraction(err) {
   return err instanceof OAuthError && INTERACTION_REQUIRED.includes(err.error);
 }
+
+/**
+ * What `revokeOnSignals()` does on each Shared Signals event by default: `end` ends every account the
+ * event's subject names (a session-scoped subject names only the account signed in with that session) and
+ * deletes its tokens; `tokens` deletes the tokens only, leaving the account `tokens-missing`, so that
+ * `resume()` asks the OP for tokens with the new claims.
+ * @type {Readonly<Record<string, 'end'|'tokens'>>}
+ */
+export const SIGNAL_REVOCATIONS = Object.freeze({
+  [CAEP.SESSION_REVOKED]: 'end',
+  [CAEP.CREDENTIAL_CHANGE]: 'end',
+  [CAEP.TOKEN_CLAIMS_CHANGE]: 'tokens',
+  [RISC.SESSIONS_REVOKED]: 'end',
+  [RISC.ACCOUNT_DISABLED]: 'end',
+  [RISC.ACCOUNT_PURGED]: 'end',
+  [RISC.CREDENTIAL_COMPROMISE]: 'end',
+  [RISC.IDENTIFIER_CHANGED]: 'end',
+});
 
 /**
  * @typedef {object} Account  One person signed in through this client in this browser. Holds no token.
@@ -74,6 +93,12 @@ export function needsInteraction(err) {
  * @property {AccountHook} [onLeave]  Runs before an account's tokens are deleted by `signOut()` or `end()`
  *           (e.g. to delete its CAEP stream while its tokens still work).
  * @property {boolean} [broadcast]  Tell this origin's other tabs about changes (BroadcastChannel). Default true.
+ * @property {import('./cache-crypto.js').CacheKeyProvider} [cacheKeyProvider]  Encrypts an application-supplied
+ *           `store` or `tabStore` (this library's stores encrypt with keys of their own). Default none: an
+ *           application store is kept in plaintext, with one console warning.
+ * @property {number} [idleTimeout]       Milliseconds an account's tokens may go unused. Default 24 h; 0: no limit.
+ * @property {number} [absoluteLifetime]  Milliseconds an account's tokens may be kept after sign-in, across
+ *           refreshes. Default 30 days; 0: no limit.
  */
 
 /**
@@ -120,7 +145,7 @@ export class AccountManager extends Emitter {
    */
   constructor(client, {
     store, tabStore, storeKey = 'accounts', refreshSkewSec = 60, maxAccounts = 10, rememberSignedOutDays = 30,
-    loginHint, onActivate, onDeactivate, onLeave, broadcast = true,
+    loginHint, onActivate, onDeactivate, onLeave, broadcast = true, cacheKeyProvider, idleTimeout, absoluteLifetime,
   } = {}) {
     super();
     this.#client = client;
@@ -128,20 +153,23 @@ export class AccountManager extends Emitter {
     // tokens kept across browser restarts are only defensible when they are DPoP-bound to a key script
     // can't read out. Without DPoP the default is memory: a reload resumes with prompt=none instead.
     const bound = !!client.dpopKey;
-    this.#store = store ?? (bound && typeof indexedDB !== 'undefined' ? new IndexedDBTokenStore() : new MemoryTokenStore());
+    this.#store = asSealedStore(store ?? (bound && typeof indexedDB !== 'undefined' ? new IndexedDBTokenStore() : new MemoryTokenStore()),
+      { cacheKeyProvider, namespace: storeKey });
     if (store && !bound && !(store instanceof MemoryTokenStore)) {
       console.warn('[oidc-caep-client] AccountManager: tokens are kept in persistent browser storage without DPoP. '
         + 'Any script in the page can read them and use them anywhere; turn on DPoP or use MemoryTokenStore.');
     }
-    this.#tabStore = tabStore ?? (globalThis.sessionStorage ? new WebStorageTokenStore({ prefix: 'oidc-caep-client:tab:' }) : new MemoryTokenStore());
+    this.#tabStore = asSealedStore(tabStore ?? (globalThis.sessionStorage ? new WebStorageTokenStore({ prefix: 'oidc-caep-client:tab:' }) : new MemoryTokenStore()),
+      { cacheKeyProvider, namespace: `tab:${storeKey}` });
     this.#storeKey = storeKey;
     this.#opts = {
       maxAccounts, rememberSignedOutDays, refreshSkewSec, onActivate, onDeactivate, onLeave,
       loginHint: loginHint ?? ((a) => a.preferred_username ?? a.email),
     };
-    this.#tokens = new TokenManager(client, { store: this.#store, refreshSkewSec });
+    this.#tokens = new TokenManager(client, { store: this.#store, refreshSkewSec, idleTimeout, absoluteLifetime });
     this.#tokens.on('refreshed', (key, ts) => { this.#onRefreshed(key, ts).catch(() => {}); });
     this.#tokens.on('expired', (key) => { this.end(key, 'Its tokens could not be renewed.').catch(() => {}); });
+    this.#tokens.on('lifetime', (key) => { this.#tokensGone(key).catch(() => {}); });
     if (broadcast && typeof BroadcastChannel !== 'undefined') {
       this.#channel = new BroadcastChannel(`oidc-caep-client:${storeKey}`);
       this.#channel.onmessage = () => { this.#onRemoteChange().catch(() => {}); };
@@ -508,6 +536,56 @@ export class AccountManager extends Emitter {
     }
     this.emit('forgotten', removed);
     this.emit('change');
+  }
+
+  // ---------------------------------------------------------------------------
+  // Shared Signals
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Has `receiver` act on this browser's cache: for each event type in `events` (default
+   * `SIGNAL_REVOCATIONS`), every account the event's subject names is ended (`end`) or has its tokens
+   * deleted (`tokens`), through the shared store, so every tab sees it. Runs beside the receiver's other
+   * handlers. Nothing happens for an event the transmitter was not asked for: request the RISC types in
+   * the receiver's `eventsRequested` to get them. `new SSFReceiver({ accounts })` calls this.
+   * @param {{ onEvent: (type: string, handler: (evt: any) => unknown) => unknown }} receiver
+   * @param {{ events?: Record<string, 'end'|'tokens'> }} [opts]
+   * @returns {typeof receiver}
+   */
+  revokeOnSignals(receiver, { events = SIGNAL_REVOCATIONS } = {}) {
+    for (const [type, action] of Object.entries(events)) {
+      if (action !== 'end' && action !== 'tokens') throw new TypeError(`Unknown action "${action}" for ${type}`);
+      receiver.onEvent(type, (evt) => this.#onSignal(evt, action));
+    }
+    return receiver;
+  }
+
+  async #onSignal(evt, action) {
+    await this.#load();
+    for (const a of this.accountsForSubject(evt?.subject)) {
+      if (action === 'end') await this.end(a.key, `The identity provider reported ${evt.name ?? 'a security event'}.`);
+      else await this.#tokensGone(a.key, { remove: true });
+    }
+  }
+
+  /**
+   * The account's tokens are gone (a lifetime passed) or are to go (a claims change): it stays listed as
+   * `tokens-missing`, so `resume()` can ask the OP for new ones.
+   */
+  async #tokensGone(key, { remove = false } = {}) {
+    if (remove) await this.#tokens.delete(key).catch(() => {});
+    let changed = false;
+    await this.#mutate(() => {
+      if (this.#accounts.get(key)?.status === 'signed-in') {
+        this.#setStatus(key, 'tokens-missing');
+        changed = true;
+      }
+    });
+    if (changed) {
+      if (this.#active === key) this.#tokens.unschedule(key);
+      this.emit('updated', this.get(key));
+      this.emit('change');
+    }
   }
 
   /** Cancels refresh timers and stops listening to other tabs (call on shutdown). */

@@ -14,7 +14,7 @@ Signature algorithms: the "Signature algorithms" section of `docs/algorithms.md`
 
 | Path | What it is |
 |---|---|
-| `packages/oidc-caep-client` | The library published to npm as `oidc-caep-client`, version line 0.2. Source is `src/*.js` (`oidc-client.js`, `jws.js` (verifies every algorithm in `algs.js`: jose for RS/PS/ES/Ed25519, noble for the rest), `dpop.js`, `pkce.js`, `token-manager.js`, `accounts.js`, `caep/`). Tests are `test/`. The package is published from the source. `npm run build:types` writes declarations under `types/`, which is not committed. |
+| `packages/oidc-caep-client` | The library published to npm as `oidc-caep-client`, version line 0.2. Source is `src/*.js` (`oidc-client.js`, `jws.js` (verifies every algorithm in `algs.js`: jose for RS/PS/ES/Ed25519, noble for the rest), `dpop.js`, `pkce.js`, `token-manager.js`, `accounts.js`, `stores.js`, `cache-crypto.js`, `caep/`). `stores.js` and `cache-crypto.js` are the token cache: AES-256-GCM envelopes, hashed slot keys, versions for compare-and-set; `docs/token-cache.md` lists every option and default. Tests are `test/`. The package is published from the source. `npm run build:types` writes declarations under `types/`, which is not committed. |
 | `demo` | The static demo. `demo/server.js` serves `demo/public/` (`app.js`, `oidc.json`). |
 | `scripts` | `register-iya-sts-client.mjs` registers the public client on iya-sts; it verifies every call against `--ca` (the live driver passes the root it checked), or against the root taken on first use, and writes a generated test-user password to `demo/generated/<user>.password` (0600) rather than printing it. `version.mjs` stamps the published version. |
 | `docs` | The GitHub Pages site. |

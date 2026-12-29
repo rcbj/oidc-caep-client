@@ -1,7 +1,13 @@
 const UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const SECRET_MEMBERS = ['access_token', 'refresh_token', 'id_token'];
+const REDACTED = '[redacted]';
 
 /**
- * Immutable-ish holder for a token endpoint response. Serializable via toJSON()/TokenSet.from().
+ * Immutable-ish holder for a token endpoint response. Kept in a store via `toStorable()`/`TokenSet.from()`.
+ *
+ * `toJSON()`, `toString()` and `util.inspect()` never show a token: `JSON.stringify(tokenSet)` in a log
+ * line or an error report prints `"[redacted]"` where each token was. Read the members themselves to use
+ * them.
  */
 export class TokenSet {
   // The members a token response can have. Declared so TypeScript knows them; the constructor fills in
@@ -68,13 +74,37 @@ export class TokenSet {
     return this.expires_at - this.effectiveSkew(skewSec) <= Math.floor(Date.now() / 1000);
   }
 
-  /** @returns {Record<string, any>} */
-  toJSON() {
+  /**
+   * Everything this token set holds, tokens included, for a store to keep. Never log it.
+   * @returns {Record<string, any>}
+   */
+  toStorable() {
     return { ...this };
   }
 
   /**
-   * @param {TokenSet|Record<string, any>} value  A TokenSet, or one as stored (`toJSON()`).
+   * What JSON shows of this token set: every member, with each token replaced by "[redacted]" and
+   * the claims left out (they are personal data).
+   * @returns {Record<string, any>}
+   */
+  toJSON() {
+    const { claims: _claims, ...rest } = this;
+    for (const m of SECRET_MEMBERS) if (rest[m] !== undefined) rest[m] = REDACTED;
+    return rest;
+  }
+
+  /** @returns {string} */
+  toString() {
+    return `[TokenSet ${this.token_type ?? ''}${this.expires_at !== undefined ? ` expires_at=${this.expires_at}` : ''}]`;
+  }
+
+  /** What `util.inspect()` (and so `console.log` in Node.js) shows. */
+  [Symbol.for('nodejs.util.inspect.custom')]() {
+    return `TokenSet ${JSON.stringify(this.toJSON())}`;
+  }
+
+  /**
+   * @param {TokenSet|Record<string, any>} value  A TokenSet, or one as stored (`toStorable()`).
    * @returns {TokenSet}
    */
   static from(value) {

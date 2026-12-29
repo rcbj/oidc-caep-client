@@ -1,7 +1,7 @@
 import { SUPPORTED_ID_TOKEN_ALGS } from './algs.js';
 import { OIDCClientError, ValidationError } from './errors.js';
 import { httpRequest, readJson } from './http.js';
-import { isSecureUrl } from './util.js';
+import { isSecureUrl, redactSecrets } from './util.js';
 
 /**
  * Client metadata values the server must honour exactly as requested; if it registers something else
@@ -51,13 +51,13 @@ export async function registerClient(providerMetadata, clientMetadata, { initial
   if (initialAccessToken) headers.authorization = `Bearer ${initialAccessToken}`;
   const res = await httpRequest(endpoint, { ...httpOpts, method: 'POST', headers, body: JSON.stringify(clientMetadata) });
   const registration = await readJson(res);
-  if (!registration?.client_id) throw new ValidationError('Registration response is missing client_id', { response: registration });
+  if (!registration?.client_id) throw new ValidationError('Registration response is missing client_id', { response: redactSecrets(registration) });
 
   for (const key of MUST_MATCH) {
     if (clientMetadata[key] !== undefined && registration[key] !== undefined && registration[key] !== clientMetadata[key]) {
       throw new ValidationError(
         `The OP registered ${key}=${registration[key]} instead of the requested ${clientMetadata[key]}`,
-        { code: 'registration_mismatch', response: registration },
+        { code: 'registration_mismatch', response: redactSecrets(registration) },
       );
     }
   }

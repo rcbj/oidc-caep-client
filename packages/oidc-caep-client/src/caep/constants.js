@@ -35,6 +35,7 @@ export const RISC = Object.freeze({
   OPT_OUT_EFFECTIVE: `${RISC_BASE}opt-out-effective`,
   RECOVERY_ACTIVATED: `${RISC_BASE}recovery-activated`,
   RECOVERY_INFORMATION_CHANGED: `${RISC_BASE}recovery-information-changed`,
+  SESSIONS_REVOKED: `${RISC_BASE}sessions-revoked`,
 });
 
 /** SSF delivery methods. */

@@ -2,9 +2,10 @@ export { OIDCClient } from './oidc-client.js';
 export { ASYMMETRIC_JWS_ALGS, SUPPORTED_ID_TOKEN_ALGS } from './algs.js';
 export { registerClient, readClientRegistration, deleteClientRegistration } from './registration.js';
 export { TokenManager } from './token-manager.js';
-export { AccountManager, accountKey, INTERACTION_REQUIRED, needsInteraction } from './accounts.js';
+export { AccountManager, accountKey, INTERACTION_REQUIRED, needsInteraction, SIGNAL_REVOCATIONS } from './accounts.js';
 export { TokenSet } from './token-set.js';
-export { IndexedDBTokenStore, MemoryTokenStore, WebStorageTokenStore, TransactionStore } from './stores.js';
+export { IndexedDBTokenStore, MemoryTokenStore, WebStorageTokenStore, TransactionStore, SealedStore } from './stores.js';
+export { IndexedDBCacheKeyProvider, RandomCacheKeyProvider, StaticCacheKeyProvider } from './cache-crypto.js';
 export { checkEncryptionKey, decryptCompactJwe, generateEncryptionKey, isCompactJwe, JWE_DECRYPT_FAILED, PQ_JWE_ALGS, publicEncryptionJwk, SUPPORTED_JWE_ALGS, SUPPORTED_JWE_ENCS, UNSUPPORTED_HPKE_ALGS } from './jwe.js';
 export { DPoPKey, DPoPNonceCache, IndexedDBKeyStore, MemoryKeyStore, WebStorageKeyStore, DPOP_ALGS, htuOf } from './dpop.js';
 export { discoverOpenIdProvider, discoverSSFTransmitter, oidcDiscoveryUrl, validateOpenIdProviderMetadata, clearDiscoveryCache } from './discovery.js';
@@ -23,6 +24,8 @@ export { Emitter } from './util.js';
 /** @typedef {import('./accounts.js').AccountHook} AccountHook */
 /** @typedef {import('./stores.js').TokenStore} TokenStore */
 /** @typedef {import('./stores.js').StoredTokens} StoredTokens */
+/** @typedef {import('./stores.js').CacheEntry} CacheEntry */
+/** @typedef {import('./cache-crypto.js').CacheKeyProvider} CacheKeyProvider */
 /** @typedef {import('./dpop.js').KeyStore} KeyStore */
 /** @typedef {import('./dpop.js').StoredKey} StoredKey */
 /** @typedef {import('./registration.js').ClientRegistration} ClientRegistration */

@@ -33,6 +33,10 @@ It works from JavaScript and TypeScript: the package ships type declarations, so
 
 Versions are ordinary semver, so `^0.2.0` takes every later 0.2 release; `npm install oidc-caep-client@next` gets the latest pre-release, when there is one newer than `latest`. [Installing](reference.md#installing) in the reference covers pinning a version and loading the package with or without a bundler.
 
+## Token cache security
+
+How the stores encrypt what they hold, hash their keys, expire entries, refresh safely and act on Shared Signals, with every option and default, is in [Token cache security](token-cache.md).
+
 ## Signature and encryption algorithms
 
 What this library verifies, what it signs, and what it encrypts or decrypts is in [Signature and encryption algorithms](algorithms.md).

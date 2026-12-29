@@ -5,7 +5,9 @@ import { calculateJwkThumbprint, createLocalJWKSet, decodeProtectedHeader, expor
 import {
   AccountManager, CAEP, clearDiscoveryCache, DPoPKey, logEventReceived, needsInteraction, OAuthError, OIDCClient, registerClient, SETValidationError, SSF, SSFReceiver, Subject,
   DPOP_ALGS, generateEncryptionKey, JWE_DECRYPT_FAILED, MemoryKeyStore, MemoryTokenStore, subjectMatches, TokenManager, TransactionStore, WebStorageKeyStore,
+  RandomCacheKeyProvider, RISC, SIGNAL_REVOCATIONS, TokenSet,
 } from '../src/index.js';
+import { inspect } from 'node:util';
 import { onceEvent } from '../src/util.js';
 import { verifyJwt } from '../src/jws.js';
 import { encryptJwe } from './support/jwe-encrypt.js';
@@ -465,8 +467,8 @@ describe('state and the authorization response', () => {
     const store = memoryStore();
     const client = await newClient({ transactionStore: store, transactionTtlSec: 60 });
     const { url, state } = await client.createAuthorizationRequest();
-    const txn = store.take(state);
-    store.set(state, { ...txn, createdAt: Date.now() - 61_000 });
+    const txn = await store.take(state);
+    await store.set(state, { ...txn, createdAt: Date.now() - 61_000 });
     await assert.rejects(client.callback(op.authorize(url)), (e) => e.code === 'transaction_expired');
   });
 
@@ -474,8 +476,8 @@ describe('state and the authorization response', () => {
     const store = memoryStore();
     const client = await newClient({ transactionStore: store });
     const { url, state } = await client.createAuthorizationRequest();
-    const txn = store.take(state);
-    store.set(state, { ...txn, issuer: 'https://other-op.test' });
+    const txn = await store.take(state);
+    await store.set(state, { ...txn, issuer: 'https://other-op.test' });
     await assert.rejects(client.callback(op.authorize(url)), (e) => e.code === 'issuer_mismatch');
   });
 
@@ -512,12 +514,12 @@ describe('state and the authorization response', () => {
     const store = memoryStore();
     const client = await newClient({ transactionStore: store });
     let { url, state } = await client.createAuthorizationRequest();
-    let txn = store.take(state);
-    store.set(state, { ...txn, codeVerifier: 'x'.repeat(43) });
+    let txn = await store.take(state);
+    await store.set(state, { ...txn, codeVerifier: 'x'.repeat(43) });
     await assert.rejects(client.callback(op.authorize(url)), (e) => e instanceof OAuthError && e.error === 'invalid_grant');
     ({ url, state } = await client.createAuthorizationRequest());
-    txn = store.take(state);
-    store.set(state, { ...txn, nonce: 'other' });
+    txn = await store.take(state);
+    await store.set(state, { ...txn, nonce: 'other' });
     await assert.rejects(client.callback(op.authorize(url)), (e) => e.code === 'nonce_mismatch');
   });
 });
@@ -1677,7 +1679,7 @@ describe('second security review fixes (client)', () => {
     assert.equal(typeof ts.toJSON(), 'object');
     const client = await newClient();
     const signedIn = await signIn(client);
-    const stored = TokenSet.from({ ...signedIn.toJSON(), claims: undefined });
+    const stored = TokenSet.from({ ...signedIn.toStorable(), claims: undefined });
     assert.equal(stored.claims, undefined, 'the id_token is not decoded without validation');
     await assert.rejects(client.userinfo(stored), (e) => e.code === 'sub_mismatch');
   });
@@ -1810,5 +1812,303 @@ describe('encrypted ID tokens and UserInfo (nested JWT: signed, then encrypted)'
     await assert.rejects(signInWith(provider, { decryptionKeys: [privateJwk] }), (e) => e.code === 'jwe_not_supported' && /allowCbc/.test(e.message));
     const { tokens } = await signInWith(provider, { decryptionKeys: [privateJwk], allowCbcJwe: true });
     assert.equal(tokens.claims.sub, 'alice');
+  });
+});
+
+describe('token cache with a provider: lifetimes, refresh races, signals, DPoP modes, redaction', () => {
+  const managers = [];
+  afterEach(() => { for (const m of managers.splice(0)) m.close(); });
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  /** Two "processes" over one backing map, with one key between them. */
+  const twoStores = () => {
+    const map = new Map();
+    const cacheKeyProvider = new RandomCacheKeyProvider();
+    return [new MemoryTokenStore({ map, cacheKeyProvider }), new MemoryTokenStore({ map, cacheKeyProvider }), map];
+  };
+  /** A fetch that holds the next refresh_token request until `release()`; `before()` runs first. */
+  const holdingRefresh = (before) => {
+    let release;
+    const held = new Promise((r) => { release = r; });
+    let reached;
+    const atRefresh = new Promise((r) => { reached = r; });
+    let armed = false;
+    const fetch = async (input, init) => {
+      if (armed && String(input).endsWith('/token') && String(init?.body ?? '').includes('grant_type=refresh_token')) {
+        armed = false;
+        reached();
+        await held;
+        await before?.();
+      }
+      return op.fetch(input, init);
+    };
+    return { fetch, arm: () => { armed = true; }, release: () => release(), atRefresh };
+  };
+
+  it('defaults: an idle or too-old entry is removed at the read; 0 turns each off', async () => {
+    const client = await newClient();
+    const idle = new TokenManager(client, { autoRefresh: false, idleTimeout: 40 });
+    managers.push(idle);
+    await idle.set('s', await signIn(client));
+    const gone = onceEvent(idle, 'lifetime');
+    await sleep(60);
+    assert.equal(await idle.get('s'), undefined);
+    assert.deepEqual(await gone, ['s', 'idle']);
+
+    const old = new TokenManager(client, { autoRefresh: false, idleTimeout: 0, absoluteLifetime: 40 });
+    managers.push(old);
+    await old.set('s', await signIn(client));
+    await sleep(60);
+    await assert.rejects(old.getTokenSet('s'), (e) => e.code === 'no_tokens');
+
+    const off = new TokenManager(client, { autoRefresh: false, idleTimeout: 0, absoluteLifetime: 0 });
+    managers.push(off);
+    await off.set('s', await signIn(client));
+    await sleep(60);
+    assert.ok(await off.get('s'));
+    assert.throws(() => new TokenManager(client, { idleTimeout: -1 }), /idleTimeout/);
+  });
+
+  it('a refresh keeps the absolute lifetime of the sign-in; lastUsedAt is written back at most once a minute', async () => {
+    const client = await newClient();
+    const store = new MemoryTokenStore();
+    const tm = new TokenManager(client, { store, autoRefresh: false });
+    managers.push(tm);
+    await tm.set('s', await signIn(client));
+    const signedIn = await store.getEntry('s');
+    await tm.getTokenSet('s', { forceRefresh: true });
+    const refreshed = await store.getEntry('s');
+    assert.equal(refreshed.createdAt, signedIn.createdAt);
+    assert.ok(refreshed.version > signedIn.version);
+    await tm.get('s');
+    assert.equal((await store.getEntry('s')).version, refreshed.version, 'a read within the minute writes nothing');
+    await store.compareAndSet('s', refreshed.version, refreshed.value, { createdAt: refreshed.createdAt, lastUsedAt: Date.now() - 61_000 });
+    await tm.get('s');
+    assert.ok(Date.now() - (await store.getEntry('s')).lastUsedAt < 5000);
+  });
+
+  it('single-flight: barrier-started callers share one refresh, round after round, across two managers on one store', async () => {
+    const client = await newClient();
+    const [a, b] = twoStores();
+    const one = new TokenManager(client, { store: a, autoRefresh: false });
+    const two = new TokenManager(client, { store: b, autoRefresh: false });
+    managers.push(one, two);
+    await one.set('s', await signIn(client));
+    for (let round = 0; round < 10; round++) {
+      const before = op.state.tokenCalls;
+      let go;
+      const gate = new Promise((r) => { go = r; });
+      const callers = Array.from({ length: 12 }, (_, i) => gate.then(() => (i % 2 ? one : two).refresh('s')));
+      go();
+      const results = await Promise.all(callers);
+      assert.equal(op.state.tokenCalls - before, 1, `round ${round}: one token request`);
+      assert.equal(new Set(results.map((r) => r.access_token)).size, 1);
+      assert.equal((await two.get('s')).refresh_token, results[0].refresh_token);
+    }
+  });
+
+  it('a sign-out racing a refresh wins: the refreshed tokens are not written back, and are revoked', async () => {
+    const h = holdingRefresh();
+    const client = await newClient({ fetch: h.fetch });
+    const [a, b] = twoStores();
+    const tm = new TokenManager(client, { store: a, autoRefresh: false });
+    managers.push(tm);
+    await tm.set('s', await signIn(client));
+    h.arm();
+    const refreshing = tm.refresh('s');
+    await h.atRefresh;
+    await b.delete('s'); // another process signs out while the request is out
+    h.release();
+    await assert.rejects(refreshing, (e) => e.code === 'no_tokens');
+    assert.equal(await a.get('s'), undefined, 'not resurrected');
+    assert.equal(op.state.refreshTokens.size, 0, 'the refreshed refresh token was revoked');
+  });
+
+  it('a touch racing a refresh does not lose the refreshed tokens', async () => {
+    let store;
+    const h = holdingRefresh(async () => {
+      const e = await store.getEntry('s');
+      await store.compareAndSet('s', e.version, e.value, { createdAt: e.createdAt, lastUsedAt: Date.now() });
+    });
+    const client = await newClient({ fetch: h.fetch });
+    store = new MemoryTokenStore();
+    const tm = new TokenManager(client, { store, autoRefresh: false });
+    managers.push(tm);
+    const first = await tm.set('s', await signIn(client));
+    h.arm();
+    const p = tm.refresh('s');
+    h.release();
+    const next = await p;
+    assert.notEqual(next.refresh_token, first.refresh_token);
+    assert.equal((await store.get('s')).refresh_token, next.refresh_token);
+  });
+
+  it('invalid_grant after another process rotated the refresh token: its tokens are used, nothing is dropped', async () => {
+    let other;
+    let rotated;
+    const h = holdingRefresh(async () => {
+      // "Process B" refreshes with the same refresh token first and writes its result.
+      const e = await other.store.getEntry('s');
+      rotated = await other.client.refresh(TokenSet.from(e.value));
+      await other.store.compareAndSet('s', e.version, rotated.toStorable(), { createdAt: e.createdAt });
+    });
+    const client = await newClient({ fetch: h.fetch });
+    const [a, b] = twoStores();
+    other = { client: await newClient(), store: b };
+    const tm = new TokenManager(client, { store: a, autoRefresh: false });
+    managers.push(tm);
+    await tm.set('s', await signIn(client));
+    h.arm();
+    const p = tm.refresh('s');
+    h.release();
+    const got = await p;
+    assert.equal(got.refresh_token, rotated.refresh_token);
+    assert.equal((await a.get('s')).refresh_token, rotated.refresh_token, 'kept, not dropped');
+  });
+
+  it('invalid_grant with nobody else\'s rotation drops the entry (signed out)', async () => {
+    const client = await newClient();
+    const store = new MemoryTokenStore();
+    const tm = new TokenManager(client, { store, autoRefresh: false });
+    managers.push(tm);
+    const ts = await tm.set('s', await signIn(client));
+    await client.revoke(ts.refresh_token, 'refresh_token');
+    await assert.rejects(tm.refresh('s'), (e) => e.error === 'invalid_grant');
+    assert.equal(await store.get('s'), undefined);
+  });
+
+  it('the default path needs no key provider, no IndexedDB and no receiver, and keeps DPoP off', async () => {
+    const client = await newClient();
+    assert.equal(client.dpopKey, undefined, 'DPoP stays off by default even where the OP offers it');
+    const tm = new TokenManager(client, { autoRefresh: false });
+    managers.push(tm);
+    await tm.set('s', await signIn(client));
+    assert.equal((await tm.getTokenSet('s', { forceRefresh: true })).token_type, 'Bearer');
+  });
+
+  it('dpop "auto" is on only where the provider advertises DPoP; "always" is always on', async () => {
+    assert.ok((await newClient({ dpop: 'auto' })).dpopKey);
+    assert.ok((await newClient({ dpop: { mode: 'auto' } })).dpopKey);
+    assert.ok((await newClient({ dpop: 'always' })).dpopKey);
+    assert.equal((await newClient({ dpop: 'never' })).dpopKey, undefined);
+    op = await createStubProvider({ metadataOverride: { dpop_signing_alg_values_supported: undefined } });
+    clearDiscoveryCache();
+    const auto = await newClient({ dpop: 'auto' });
+    assert.equal(auto.dpopKey, undefined);
+    assert.equal((await signIn(auto)).token_type, 'Bearer');
+    assert.ok((await newClient({ dpop: 'always' })).dpopKey);
+  });
+
+  describe('Shared Signals revoke through the store', () => {
+    const tab = async (client, shared, opts = {}) => {
+      const m = new AccountManager(client, { store: shared, tabStore: new MemoryTokenStore(), broadcast: false, ...opts });
+      managers.push(m);
+      return m.init();
+    };
+    const add = async (accounts, sub) => {
+      const { url } = await accounts.addAccount();
+      return accounts.handleCallback(op.authorize(url, sub));
+    };
+    /** Stands in for an SSFReceiver: keeps the handlers and delivers events to them. */
+    const fakeReceiver = () => {
+      const handlers = new Map();
+      return {
+        onEvent(type, fn) { (handlers.get(type) ?? handlers.set(type, []).get(type)).push(fn); return this; },
+        async deliver(type, subject) {
+          for (const fn of handlers.get(type) ?? []) await fn({ type, name: type.slice(type.lastIndexOf('/') + 1), subject });
+        },
+        types: () => [...handlers.keys()].sort(),
+      };
+    };
+
+    it('nothing is registered unless the application gives the receiver the accounts', async () => {
+      const calls = [];
+      const accounts = { revokeOnSignals: (r) => calls.push(r) };
+      const plain = new SSFReceiver({ transmitterIssuer: op.issuer, onEventReceived: null });
+      assert.equal(calls.length, 0);
+      const bound = new SSFReceiver({ transmitterIssuer: op.issuer, onEventReceived: null, accounts });
+      assert.deepEqual(calls, [bound]);
+      assert.notEqual(plain, bound);
+      const r = fakeReceiver();
+      const m = await tab(await newClient(), new MemoryTokenStore());
+      m.revokeOnSignals(r);
+      assert.deepEqual(r.types(), Object.keys(SIGNAL_REVOCATIONS).sort());
+    });
+
+    it('each event removes exactly the accounts it names, seen by a second tab on the same store', async () => {
+      const [shared, sharedTwo] = twoStores();
+      const client = await newClient();
+      const first = await tab(client, shared);
+      const alice = await add(first, 'alice');
+      const bob = await add(first, 'bob');
+      const carol = await add(first, 'carol');
+      const second = await tab(client, sharedTwo);
+      const r = fakeReceiver();
+      second.revokeOnSignals(r);
+      const status = async (m, k) => { await m.init(); return m.get(k)?.status; };
+
+      await r.deliver(CAEP.SESSION_REVOKED, Subject.complex({ user: Subject.issSub(op.issuer, 'alice'), session: Subject.opaque('another-sid') }));
+      assert.equal(await status(first, alice.account.key), 'signed-in', 'another session of alice: nothing');
+      await r.deliver(RISC.ACCOUNT_DISABLED, Subject.issSub('https://other-op.test', 'alice'));
+      assert.equal(await status(first, alice.account.key), 'signed-in', 'another issuer: nothing');
+
+      await r.deliver(CAEP.SESSION_REVOKED, Subject.complex({ user: Subject.issSub(op.issuer, 'alice'), session: Subject.opaque(alice.account.sid) }));
+      assert.equal(await status(first, alice.account.key), 'ended');
+      assert.equal(await shared.get(alice.account.key), undefined, 'its tokens are gone from the shared store');
+      assert.equal(await status(first, bob.account.key), 'signed-in');
+
+      await r.deliver(CAEP.TOKEN_CLAIMS_CHANGE, Subject.issSub(op.issuer, 'bob'));
+      assert.equal(await status(first, bob.account.key), 'tokens-missing');
+      assert.equal(await shared.get(bob.account.key), undefined);
+      assert.ok(await shared.get(carol.account.key), 'carol untouched');
+
+      for (const type of [RISC.SESSIONS_REVOKED, RISC.ACCOUNT_PURGED, RISC.CREDENTIAL_COMPROMISE, RISC.IDENTIFIER_CHANGED, CAEP.CREDENTIAL_CHANGE, RISC.ACCOUNT_DISABLED]) {
+        const m = await tab(client, new MemoryTokenStore());
+        const who = await add(m, 'dave');
+        const other = await add(m, 'erin');
+        const rr = fakeReceiver();
+        m.revokeOnSignals(rr);
+        await rr.deliver(type, Subject.issSub(op.issuer, 'dave'));
+        assert.equal(m.get(who.account.key).status, 'ended', type);
+        assert.equal(m.get(other.account.key).status, 'signed-in', type);
+      }
+    });
+
+    it('a revocation racing a refresh: the account ends and no tokens are left', async () => {
+      const h = holdingRefresh();
+      const client = await newClient({ fetch: h.fetch });
+      const shared = new MemoryTokenStore();
+      const accounts = await tab(client, shared);
+      const alice = await add(accounts, 'alice');
+      const r = fakeReceiver();
+      accounts.revokeOnSignals(r);
+      h.arm();
+      const refreshing = accounts.refresh().catch((e) => e);
+      await h.atRefresh;
+      const revoking = r.deliver(CAEP.SESSION_REVOKED, Subject.issSub(op.issuer, 'alice'));
+      h.release();
+      await Promise.all([refreshing, revoking]);
+      assert.equal(accounts.get(alice.account.key).status, 'ended');
+      assert.equal(await shared.get(alice.account.key), undefined);
+    });
+  });
+
+  it('errors and logs carry no token, key or client secret', async () => {
+    op = await createStubProvider({ registrationOverride: { client_secret: 'oops-secret' } });
+    const err = await OIDCClient.register(op.metadata, { redirect_uris: [REDIRECT] }, { fetch: op.fetch }).catch((e) => e);
+    assert.match(err.message, /confidential/);
+    assert.ok(!inspect(err, { depth: 9 }).includes('oops-secret'));
+    assert.equal(err.response.registration_access_token, '[redacted]', 'the registration access token too');
+
+    op = await createStubProvider();
+    clearDiscoveryCache();
+    const client = await newClient({ dpop: 'always' });
+    const tm = new TokenManager(client, { autoRefresh: false });
+    managers.push(tm);
+    const ts = await tm.set('session-key-1', await signIn(client));
+    const missing = await tm.getTokenSet('nobody-session').catch((e) => e);
+    assert.ok(!missing.message.includes('nobody-session'));
+    const shown = [inspect(ts, { depth: 9 }), JSON.stringify(ts), String(ts), inspect(client.dpopKey, { depth: 9 }),
+      JSON.stringify(client.dpopKey), inspect(tm, { depth: 9 })].join('\n');
+    for (const secret of [ts.access_token, ts.refresh_token, ts.id_token]) assert.ok(!shown.includes(secret));
   });
 });
