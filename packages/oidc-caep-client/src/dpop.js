@@ -1,5 +1,7 @@
-import { calculateJwkThumbprint, exportJWK, generateKeyPair, importJWK, SignJWT } from 'jose';
-import { BYTE_KEY_ALGS, SIGNING_ALGS, byteKey, jwkThumbprint, signCompact } from './signer.js';
+import { calculateJwkThumbprint, exportJWK, importJWK } from 'jose';
+import { algorithmsFor, providerFor } from './algorithm-table.js';
+import { byteKey, jwkThumbprint, signCompact } from './providers/iya/signer.js';
+import * as standard from './providers/standard.js';
 import { base64url, digest } from './util.js';
 
 /** @param {string} s */
@@ -9,9 +11,9 @@ const base64urlDecode = (s) => Uint8Array.from(atob(s.replace(/-/g, '+').replace
  * DPoP proof algorithms this library can create, in preference order: the WebCrypto ones first (their
  * private key can be non-extractable), then ES256K and the post-quantum and composite algorithms, whose
  * key is held as bytes in the page and is always extractable. EdDSA is Ed25519; Ed448 is not offered
- * until rcbj/iya-sts#2708.
+ * until rcbj/iya-sts#2708. They are the `jws-sign` rows of `src/algorithm-table.js`.
  */
-export const DPOP_ALGS = SIGNING_ALGS;
+export const DPOP_ALGS = Object.freeze(algorithmsFor('jws-sign'));
 
 /**
  * Where a DPoP key pair is kept between page loads. `extractable: true` says the store can only hold an
@@ -91,7 +93,9 @@ export class DPoPKey {
         ? 'EdDSA with Ed448 is not offered for DPoP: iya-sts refuses it until rcbj/iya-sts#2708'
         : `${alg} is not a DPoP algorithm this library creates (${DPOP_ALGS.join(', ')})`);
     }
-    if (BYTE_KEY_ALGS.includes(alg)) {
+    // The algorithm table decides: jose signs with a WebCrypto key, this library's own signer with a
+    // byte-held one (the algorithms WebCrypto lacks in browsers).
+    if (providerFor('jws-sign', alg) === 'iya') {
       const held = await byteKey(alg, secret);
       const key = new DPoPKey(alg, undefined, held.publicJwk, await jwkThumbprint(held.publicJwk));
       key.#secret = held.secret;
@@ -100,7 +104,7 @@ export class DPoPKey {
       return key;
     }
     // RSA-3072: iya-sts in product mode refuses a peer RSA key under 3072 bits (keys.peerRsaMinBits).
-    const pair = keyPair ?? await generateKeyPair(alg, { extractable, ...(/^(RS|PS)/.test(alg) ? { modulusLength: 3072 } : {}) });
+    const pair = keyPair ?? await standard.generateSigningKey(alg, { extractable, ...(/^(RS|PS)/.test(alg) ? { modulusLength: 3072 } : {}) });
     const { kty, crv, x, y, n, e } = await exportJWK(pair.publicKey);
     const publicJwk = Object.fromEntries(Object.entries({ kty, crv, x, y, n, e }).filter(([, v]) => v !== undefined));
     const thumbprint = await calculateJwkThumbprint(publicJwk, 'sha256');
@@ -135,10 +139,7 @@ export class DPoPKey {
     if (this.#secret) {
       return signCompact({ typ: 'dpop+jwt', alg: this.alg, jwk: this.publicJwk }, { ...claims, iat: Math.floor(Date.now() / 1000) }, this.alg, this.#secret);
     }
-    return new SignJWT(claims)
-      .setProtectedHeader({ typ: 'dpop+jwt', alg: this.alg, jwk: this.publicJwk })
-      .setIssuedAt()
-      .sign(this.#privateKey);
+    return standard.sign({ typ: 'dpop+jwt', alg: this.alg, jwk: this.publicJwk }, claims, this.#privateKey);
   }
 }
 
