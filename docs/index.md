@@ -11,7 +11,7 @@ An OpenID Connect client library for **browser single-page apps**. It runs entir
 - **Several accounts:** several people signed in to one browser, with one active account per tab.
 - **CAEP:** subscribing to the identity provider's Shared Signals stream, with one handler per CAEP event and a hook for your own logic.
 
-It uses Web APIs only and depends on [`jose`](https://github.com/panva/jose) and, for the signature algorithms WebCrypto lacks, the audited pure-JavaScript [`@noble/post-quantum`](https://github.com/paulmillr/noble-post-quantum), [`@noble/curves`](https://github.com/paulmillr/noble-curves) and [`@noble/hashes`](https://github.com/paulmillr/noble-hashes) (all MIT). The JWS algorithms it verifies, every one by name, with the runtime each needs, are in [Signature algorithms](algorithms.md#signature-algorithms); the noble code is loaded only when a token needs it. Under Node.js it needs Node.js 24.22.1 or later.
+It uses Web APIs only and depends on [`jose`](https://github.com/panva/jose), which does every JOSE algorithm it supports, and, for the post-quantum and other algorithms jose and WebCrypto lack (each named with its provider in [Who does the cryptography](algorithms.md#who-does-the-cryptography)), the audited pure-JavaScript [`@noble/post-quantum`](https://github.com/paulmillr/noble-post-quantum), [`@noble/curves`](https://github.com/paulmillr/noble-curves) and [`@noble/hashes`](https://github.com/paulmillr/noble-hashes) (all MIT). The JWS algorithms it verifies, every one by name, with the runtime each needs, are in [Signature algorithms](algorithms.md#signature-algorithms); the noble code is loaded only when a token needs it. Under Node.js it needs Node.js 24.22.1 or later.
 
 ## Install
 
