@@ -249,6 +249,33 @@ describe('base64url segments are decoded strictly', () => {
     }
   });
 
+  it('a member that is not strict is never used, and does not stop the strict member from being used', async () => {
+    for (const name of ['ES256', 'ES256K', 'ML-DSA-44']) {
+      const v = jws(name);
+      const good = v.jwks.keys.find((k) => k.kid === v.header.kid);
+      const member = good.pub === undefined ? 'x' : 'pub';
+      const unrelated = { ...good, kid: 'unrelated', [member]: respell(good[member]) };
+      const { payload } = await verify(v, v.token, { keys: [unrelated, good] });
+      assert.equal(payload.jti, v.payload.jti, name);
+      // The same key spelled differently under the token's own kid is never used.
+      const respelled = { ...good, [member]: respell(good[member]) };
+      await assert.rejects(verify(v, v.token, { keys: [respelled] }), (e) => e instanceof errors.JOSEError, `${name}: the only key is not strict`);
+      const both = await verify(v, v.token, { keys: [respelled, { ...good, kid: v.header.kid }] }).then(() => 'verified', (e) => e.code);
+      assert.ok(both === 'verified', `${name}: a strict member beside one that is not: ${both}`);
+    }
+  });
+
+  it('ECDH-ES PartyUInfo and PartyVInfo spelled differently fail with the one error', async () => {
+    const priv = { ...generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey.export({ format: 'jwk' }), use: 'enc' };
+    const pub = await importJWK(publicEncryptionJwk(priv), 'ECDH-ES+A128KW');
+    for (const member of ['apu', 'apv']) {
+      const strict = await new CompactEncrypt(new TextEncoder().encode('x')).setProtectedHeader({ alg: 'ECDH-ES+A128KW', enc: 'A256GCM', [member]: 'YQ' }).encrypt(pub);
+      assert.equal(new TextDecoder().decode((await decryptCompactJwe(strict, [priv])).plaintext), 'x', member);
+      const token = await new CompactEncrypt(new TextEncoder().encode('x')).setProtectedHeader({ alg: 'ECDH-ES+A128KW', enc: 'A256GCM', [member]: respell('YQ') }).encrypt(pub);
+      await assert.rejects(decryptCompactJwe(token, [priv]), (e) => e.message === JWE_DECRYPT_FAILED, member);
+    }
+  });
+
   it('a JWE segment, header member or decryption key member spelled differently fails with the one error', async () => {
     const cases = [
       ['RSA-OAEP-256__A256GCM', (p) => { p[4] = respell(p[4]); }],

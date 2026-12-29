@@ -86,21 +86,49 @@ export async function verifyJwt(token, keySource, options = {}) {
 }
 
 /**
- * jose's jwtVerify, and then the JWK Set members it could have used: every key whose kid (when the token
- * names one) and key type fit must hold strict base64url, as `selectKeys` requires of the keys this module
- * uses itself. jose takes no key filter, so a set holding such a key refuses the token after the fact.
+ * jose's jwtVerify, choosing only among the JWK Set members whose base64url members are strict, as
+ * `selectKeys` does for the keys this module uses itself. jose takes no key filter, so it is handed a key
+ * function: the caller's set is asked first (so a remote set loads, refreshes and cools down exactly as
+ * before, and its own errors stand), and the key is then chosen from a local set of the strict members.
+ * A member that is not strict is never used, and does not stop another member from being used.
  * @param {string} token
  * @param {any} keySource
  * @param {Record<string, any>} options
  */
-async function viaJose(token, keySource, options) {
-  const result = await standard.verifyJwt(token, keySource, options);
-  const { kid } = result.protectedHeader;
-  const keys = typeof keySource?.jwks === 'function' ? (keySource.jwks()?.keys ?? []) : [];
-  const candidates = keys.filter((jwk) => jwk && typeof jwk === 'object' && (kid === undefined || jwk.kid === kid));
-  if (candidates.some((jwk) => !canonicalKeyMembers(jwk))) throw new errors.JWKInvalid('A JWK member is not strict base64url');
-  return result;
+function viaJose(token, keySource, options) {
+  if (typeof keySource !== 'function' || typeof keySource.jwks !== 'function') return standard.verifyJwt(token, keySource, options);
+  /** @param {any} protectedHeader @param {any} jws */
+  const strictKeys = async (protectedHeader, jws) => {
+    try {
+      await keySource(protectedHeader, jws);
+    } catch (err) {
+      // Several members fit: the strict set below decides. One strict member is used; several still
+      // refuse with this same error, as jose's own sets always have.
+      if (!(err instanceof errors.JWKSMultipleMatchingKeys)) throw err;
+    }
+    return strictSet(keySource)(protectedHeader, jws);
+  };
+  return standard.verifyJwt(token, strictKeys, options);
 }
+
+/**
+ * The strict members of a JWK Set, as a jose local set. Remembered per key source and rebuilt only when
+ * the set's content changes, so imported keys are reused as jose's own sets reuse them. Safe under
+ * concurrent calls: each call reads one snapshot and builds or reuses one immutable set.
+ * @param {any} keySource
+ */
+function strictSet(keySource) {
+  const keys = (keySource.jwks()?.keys ?? []).filter((jwk) => jwk && typeof jwk === 'object' && canonicalKeyMembers(jwk));
+  const json = JSON.stringify(keys);
+  const held = STRICT_SETS.get(keySource);
+  if (held?.json === json) return held.set;
+  const set = standard.localKeySet({ keys });
+  STRICT_SETS.set(keySource, { json, set });
+  return set;
+}
+
+/** @type {WeakMap<object, { json: string, set: any }>} */
+const STRICT_SETS = new WeakMap();
 
 /**
  * Whether every base64url member of a JWK is strict base64url (no padding, nothing outside the alphabet,

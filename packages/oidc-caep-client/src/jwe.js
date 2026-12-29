@@ -202,7 +202,12 @@ function checkEpk(jwk, epk) {
 
 async function openWith(alg, header, jwk, content, encryptedKey, iv, ciphertext, tag, aad, token) {
   if (RSA_ALGS[alg] && rsaBits(b64u(jwk.n)) < 2048) throw failed();
-  if (alg === 'ECDH-ES' || ECDH_KW[alg]) checkEpk(jwk, header.epk);
+  if (alg === 'ECDH-ES' || ECDH_KW[alg]) {
+    checkEpk(jwk, header.epk);
+    // PartyUInfo and PartyVInfo are strict base64url too, whichever provider derives the key.
+    if (header.apu !== undefined) b64u(header.apu);
+    if (header.apv !== undefined) b64u(header.apv);
+  }
   if (providerFor('jwe-alg', alg, jwk.crv) === 'standard') {
     // The enc is pinned to the header's, which the wrapper has already allowed.
     return standard.decrypt(token, jwk, alg, String(header.enc));

@@ -1,4 +1,4 @@
-import { compactDecrypt, exportJWK, generateKeyPair, importJWK, jwtVerify, SignJWT } from 'jose';
+import { compactDecrypt, createLocalJWKSet, exportJWK, generateKeyPair, importJWK, jwtVerify, SignJWT } from 'jose';
 
 /**
  * The `standard` JOSE provider: jose (^6.3.1) on the runtime's WebCrypto, for every row of
@@ -77,6 +77,14 @@ export function generateSigningKey(alg, options) {
  */
 export function importKey(jwk, alg, options) {
   return importJWK(jwk, alg, options);
+}
+
+/**
+ * A jose JWK Set function over a JWK Set held in memory.
+ * @param {{ keys: Jwk[] }} jwks
+ */
+export function localKeySet(jwks) {
+  return createLocalJWKSet(/** @type {any} */ (jwks));
 }
 
 /** @param {CryptoKey} key */
