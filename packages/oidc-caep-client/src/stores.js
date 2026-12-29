@@ -37,9 +37,14 @@ import { withLock } from './util.js';
 const INSPECT = Symbol.for('nodejs.util.inspect.custom');
 const INVALID = Symbol('invalid');
 
-/** The next version of a slot: past the previous one, and past any a deleted entry there could have had. */
+/**
+ * The next version of a slot: past the previous one, and past any a deleted entry there could have had.
+ * The clock part counts in thousandths of a millisecond, so up to a thousand writes of one slot in a
+ * millisecond still leave a new entry after a delete past every version the deleted one had. It stays a
+ * safe integer until the year 2255.
+ */
 function nextVersion(previous) {
-  return Math.max((Number.isSafeInteger(previous) ? previous : 0) + 1, Date.now());
+  return Math.max((Number.isSafeInteger(previous) ? previous : 0) + 1, Date.now() * 1000);
 }
 
 // ---------------------------------------------------------------------------------------------------------

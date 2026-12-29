@@ -33,7 +33,7 @@ What is cached does not change. The ID token, its validated claims and the refre
 Every entry a store of this library holds is an envelope:
 
 ```json
-{ "v": 1, "kid": "…", "nonce": "…", "ct": "…", "version": 1767052800000 }
+{ "v": 1, "kid": "…", "nonce": "…", "ct": "…", "version": 1767052800000000 }
 ```
 
 - `ct` is AES-256-GCM ciphertext with its 16-byte tag, from WebCrypto. There is no hand-written cipher.
