@@ -590,7 +590,8 @@ export class AccountManager extends Emitter {
         // is about, so tokens created after its iat (plus retryClockSkewMs) are left alone.
         if (evt?.deferred && Number.isFinite(evt.iat)) {
           const entry = await this.#store.getEntry(a.key, { strict: true });
-          if (entry && entry.createdAt > evt.iat * 1000 + this.#opts.retryClockSkewMs) continue;
+          // iat is in whole seconds: compare createdAt at the same precision, so the second of the iat counts.
+          if (entry && Math.floor(entry.createdAt / 1000) * 1000 > evt.iat * 1000 + this.#opts.retryClockSkewMs) continue;
         }
         if (action === 'end') await this.#end(a.key, `The identity provider reported ${evt.name ?? 'a security event'}.`, { strict: true });
         else await this.#tokensGone(a.key, { remove: true, strict: true });

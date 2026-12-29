@@ -2335,20 +2335,23 @@ describe('token cache with a provider: lifetimes, refresh races, signals, DPoP m
     it('an event applied late from the retry list ends only what was signed in at or before its iat, within retryClockSkewMs', async () => {
       const client = await newClient();
       /** Signs dave in on a store of its own, and delivers the event late, `afterIat` ms after the sign-in. */
-      const lateEvent = async (afterIat, opts = {}) => {
+      const lateEvent = async (afterIat, opts = {}, iatOf = (createdAt) => (createdAt - afterIat) / 1000) => {
         const store = new MemoryTokenStore();
         const m = await tab(client, store, opts);
         const signedIn = await add(m, 'dave');
         const { createdAt } = await store.getEntry(signedIn.account.key);
         const rr = fakeReceiver();
         m.revokeOnSignals(rr);
-        await rr.deliver(RISC.ACCOUNT_DISABLED, Subject.issSub(op.issuer, 'dave'), { iat: (createdAt - afterIat) / 1000, deferred: true });
+        await rr.deliver(RISC.ACCOUNT_DISABLED, Subject.issSub(op.issuer, 'dave'), { iat: iatOf(createdAt), deferred: true });
         return m.get(signedIn.account.key).status;
       };
       assert.equal(await lateEvent(-1000), 'ended', 'signed in before the iat: ended');
       assert.equal(await lateEvent(30_000), 'ended', 'signed in 30 s after the iat: within the default 60 s, ended');
       assert.equal(await lateEvent(90_000), 'signed-in', 'signed in 90 s after the iat: survives');
       assert.equal(await lateEvent(30_000, { retryClockSkewMs: 0 }), 'signed-in', 'with no tolerance, 30 s after survives');
+      // iat is in whole seconds: with no tolerance, a sign-in in the iat's own second is still ended.
+      assert.equal(await lateEvent(0, { retryClockSkewMs: 0 }, (createdAt) => Math.floor(createdAt / 1000)), 'ended',
+        'signed in within the iat\'s second: ended');
       assert.throws(() => new AccountManager(client, { retryClockSkewMs: -1 }), /retryClockSkewMs/);
       // On time (not deferred), the event acts as before, whenever the sign-in was.
       const m = await tab(client, new MemoryTokenStore());
