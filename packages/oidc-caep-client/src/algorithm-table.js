@@ -65,9 +65,10 @@ export const ALGORITHM_TABLE = Object.freeze(/** @type {AlgorithmRow[]} */ ([
   ...SLH_DSA.map((alg) => ({ use: 'jws-verify', alg, provider: I, expected: WAIT.slhDsa })),
   ...COMPOSITES.map((alg) => ({ use: 'jws-verify', alg, provider: I, expected: WAIT.composite })),
 
-  // JWS signing: DPoP proofs, in DPOP_ALGS's order of preference (the WebCrypto ones first).
+  // JWS signing: DPoP proofs, in DPOP_ALGS's order of preference (the WebCrypto ones first). EdDSA is
+  // signed with Ed25519 only: iya-sts refuses Ed448 for DPoP until rcbj/iya-sts#2708.
   ...['ES256', 'ES384', 'ES512', 'PS256', 'PS384', 'PS512', 'RS256', 'RS384', 'RS512', 'EdDSA']
-    .map((alg) => ({ use: 'jws-sign', alg, provider: S, ...(alg === 'EdDSA' ? { key: 'Ed25519' } : {}) })),
+    .map((alg) => ({ use: 'jws-sign', alg, provider: S })),
   { use: 'jws-sign', alg: 'ES256K', provider: I, expected: WAIT.secp256k1 },
   ...ML_DSA.map((alg) => ({ use: 'jws-sign', alg, provider: I, expected: WAIT.mlDsaSign })),
   ...SLH_DSA.map((alg) => ({ use: 'jws-sign', alg, provider: I, expected: WAIT.slhDsa })),
