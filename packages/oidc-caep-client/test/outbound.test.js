@@ -9,7 +9,7 @@ import { describe, it } from 'node:test';
 import { createLocalJWKSet, decodeProtectedHeader } from 'jose';
 import { DPOP_ALGS, DPoPKey } from '../src/index.js';
 import { verifyJwt } from '../src/jws.js';
-import { BYTE_KEY_ALGS, jwkThumbprint, WEBCRYPTO_ALGS } from '../src/signer.js';
+import { BYTE_KEY_ALGS, jwkThumbprint, WEBCRYPTO_ALGS } from '../src/providers/iya/signer.js';
 
 const artifacts = process.env.OUTBOUND_ARTIFACTS_DIR;
 if (artifacts) mkdirSync(artifacts, { recursive: true });

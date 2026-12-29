@@ -9,7 +9,7 @@ import {
 import { onceEvent } from '../src/util.js';
 import { verifyJwt } from '../src/jws.js';
 import { encryptJwe } from './support/jwe-encrypt.js';
-import { jwkThumbprint } from '../src/signer.js';
+import { jwkThumbprint } from '../src/providers/iya/signer.js';
 
 /**
  * In-memory test double for an OpenID Provider + SSF transmitter that ENFORCES what a strict OP would:

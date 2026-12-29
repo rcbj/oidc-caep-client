@@ -1,17 +1,16 @@
+import { algorithmsFor } from './algorithm-table.js';
+
 /**
- * Asymmetric JWS algorithms this library can verify, in browsers and Node.js.
+ * Asymmetric JWS algorithms this library can verify, in browsers and Node.js: the `jws-verify` rows of
+ * `src/algorithm-table.js`, which also says who verifies each one.
  *
- * jose (WebCrypto) verifies RS*, PS*, ES256/384/512, `Ed25519`, and `EdDSA` with an Ed25519 key. The rest,
- * which browsers' WebCrypto does not offer, are verified by `jws.js` with @noble/curves (ES256K, `EdDSA` with
- * an Ed448 key) and @noble/post-quantum (ML-DSA, SLH-DSA, and the ML-DSA half of the composites), imported
+ * jose (WebCrypto) verifies RS*, PS*, ES256/384/512, `Ed25519`, `EdDSA` with an Ed25519 key, and ML-DSA
+ * where the runtime's WebCrypto has it. The rest, which browsers' WebCrypto does not offer, are verified by
+ * this library's own code (`src/providers/iya/jws.js`) with @noble/curves (ES256K, `EdDSA` with an Ed448
+ * key) and @noble/post-quantum (ML-DSA elsewhere, SLH-DSA, and the ML-DSA half of the composites), imported
  * only when a token needs them. `EdDSA` covers both curves; the key's `crv` decides.
  */
-export const ASYMMETRIC_JWS_ALGS = Object.freeze([
-  'RS256', 'RS384', 'RS512', 'PS256', 'PS384', 'PS512', 'ES256', 'ES384', 'ES512', 'ES256K', 'EdDSA', 'Ed25519',
-  'ML-DSA-44', 'ML-DSA-65', 'ML-DSA-87', 'SLH-DSA-SHA2-128s', 'SLH-DSA-SHAKE-128s',
-  'ML-DSA-44-ES256', 'ML-DSA-65-ES256', 'ML-DSA-65-ES384', 'ML-DSA-87-ES384',
-  'ML-DSA-44-Ed25519', 'ML-DSA-65-Ed25519', 'ML-DSA-87-Ed448',
-]);
+export const ASYMMETRIC_JWS_ALGS = Object.freeze(algorithmsFor('jws-verify'));
 
 /**
  * ID token algorithms this library can verify. A public client has no secret, so HS* (MACed with the

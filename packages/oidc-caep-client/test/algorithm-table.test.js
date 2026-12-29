@@ -1,0 +1,215 @@
+// The algorithm table (src/algorithm-table.js): what it covers, the checklist of every row still on this
+// library's own code (`iya`) and what has to ship before it moves to jose, the rows on both sides proved
+// through the route the table names, and both providers running at once.
+import assert from 'node:assert/strict';
+import { generateKeyPairSync } from 'node:crypto';
+import { readdirSync, readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { describe, it } from 'node:test';
+import { createLocalJWKSet, CompactEncrypt, importJWK, base64url, errors } from 'jose';
+import { ALGORITHM_TABLE, algorithmsFor, providerFor } from '../src/algorithm-table.js';
+import { ASYMMETRIC_JWS_ALGS } from '../src/algs.js';
+import { DPOP_ALGS } from '../src/dpop.js';
+import { decryptCompactJwe, JWE_DECRYPT_FAILED, publicEncryptionJwk, SUPPORTED_JWE_ALGS, SUPPORTED_JWE_ENCS } from '../src/jwe.js';
+import { verifyJwt } from '../src/jws.js';
+import { IYA_JWS_ALGS, verifySignature } from '../src/providers/iya/jws.js';
+import { BYTE_KEY_ALGS, WEBCRYPTO_ALGS } from '../src/providers/iya/signer.js';
+import { webCryptoHas } from '../src/providers/standard.js';
+import { encryptX448 } from './support/jwe-encrypt.js';
+
+const here = dirname(fileURLToPath(import.meta.url));
+const jwsDir = join(here, 'fixtures', 'sig-interop', 'jws');
+const jweDir = join(here, 'fixtures', 'outbound-jwe');
+const jws = (name) => JSON.parse(readFileSync(join(jwsDir, `${name}.json`), 'utf8'));
+const jwe = (name) => JSON.parse(readFileSync(join(jweDir, `${name}.json`), 'utf8'));
+
+/**
+ * THE CHECKLIST: every row the table routes to this library's own code, and what has to ship first. Moving
+ * a row to jose is changing its provider in src/algorithm-table.js and deleting its line here; this test
+ * fails until both are done, so the switch cannot happen by accident or be half done.
+ */
+const SECP256K1 = 'none announced: jose 6 does only what WebCrypto offers, and WebCrypto has no secp256k1';
+const ED448 = 'none announced: jose 6 dropped Ed448 and X448 because browsers\' WebCrypto lacks them; moves when they ship there';
+const ML_DSA = 'jose 6.3 already verifies ML-DSA (AKP keys) through WebCrypto; this fallback goes when every supported browser has WebCrypto ML-DSA';
+const ML_DSA_SIGN = 'jose 6.3 signs ML-DSA with a WebCrypto key; moves when every supported browser has WebCrypto ML-DSA (the DPoP key then becomes non-extractable)';
+const SLH_DSA = 'none announced: needs a JOSE registration for SLH-DSA and WebCrypto SLH-DSA';
+const COMPOSITE = 'none announced: waits for draft-ietf-jose-pq-composite-sigs to become an RFC';
+const ML_KEM = 'none announced: waits for draft-ietf-jose-pqc-kem to become an RFC, and WebCrypto ML-KEM';
+const HPKE = 'none announced: waits for draft-ietf-jose-hpke-encrypt to become an RFC, and WebCrypto HPKE';
+const COMPOSITES = ['ML-DSA-44-ES256', 'ML-DSA-65-ES256', 'ML-DSA-65-ES384', 'ML-DSA-87-ES384', 'ML-DSA-44-Ed25519', 'ML-DSA-65-Ed25519', 'ML-DSA-87-Ed448'];
+const HPKES = ['HPKE-0', 'HPKE-1', 'HPKE-2', 'HPKE-3', 'HPKE-5', 'HPKE-7', 'HPKE-8', 'HPKE-10', 'HPKE-12', 'HPKE-14', 'HPKE-15', 'HPKE-16'];
+const IYA_CHECKLIST = [
+  // [use, alg, key curve or '', what has to ship]
+  ['jws-verify', 'ES256K', '', SECP256K1],
+  ['jws-verify', 'EdDSA', 'Ed448', ED448],
+  ['jws-verify', 'ML-DSA-44', '', ML_DSA],
+  ['jws-verify', 'ML-DSA-65', '', ML_DSA],
+  ['jws-verify', 'ML-DSA-87', '', ML_DSA],
+  ['jws-verify', 'SLH-DSA-SHA2-128s', '', SLH_DSA],
+  ['jws-verify', 'SLH-DSA-SHAKE-128s', '', SLH_DSA],
+  ...COMPOSITES.map((alg) => ['jws-verify', alg, '', COMPOSITE]),
+  ['jws-sign', 'ES256K', '', SECP256K1],
+  ['jws-sign', 'ML-DSA-44', '', ML_DSA_SIGN],
+  ['jws-sign', 'ML-DSA-65', '', ML_DSA_SIGN],
+  ['jws-sign', 'ML-DSA-87', '', ML_DSA_SIGN],
+  ['jws-sign', 'SLH-DSA-SHA2-128s', '', SLH_DSA],
+  ['jws-sign', 'SLH-DSA-SHAKE-128s', '', SLH_DSA],
+  ...COMPOSITES.map((alg) => ['jws-sign', alg, '', COMPOSITE]),
+  ['jwe-alg', 'ECDH-ES', 'X448', ED448],
+  ['jwe-alg', 'ECDH-ES+A128KW', 'X448', ED448],
+  ['jwe-alg', 'ECDH-ES+A192KW', 'X448', ED448],
+  ['jwe-alg', 'ECDH-ES+A256KW', 'X448', ED448],
+  ...['ML-KEM-512', 'ML-KEM-768', 'ML-KEM-1024', 'ML-KEM-512+A128KW', 'ML-KEM-768+A192KW', 'ML-KEM-1024+A256KW'].map((alg) => ['jwe-alg', alg, '', ML_KEM]),
+  ...[...HPKES, ...HPKES.map((a) => `${a}-KE`)].map((alg) => ['jwe-alg', alg, '', HPKE]),
+];
+
+describe('the algorithm table', () => {
+  it('lists every iya row, with what has to ship before it moves (the migration checklist)', () => {
+    const iyaRows = ALGORITHM_TABLE.filter((r) => r.provider === 'iya' || r.otherwise === 'iya')
+      .map((r) => [r.use, r.alg, r.key ?? '', r.expected]);
+    assert.deepEqual(iyaRows, IYA_CHECKLIST, 'a row moved between providers: update the checklist in this test with it');
+    for (const row of ALGORITHM_TABLE) {
+      if (row.provider === 'standard' && !row.otherwise) assert.equal(row.expected, undefined, `${row.use} ${row.alg} is jose's and needs no "expected"`);
+    }
+  });
+
+  it('is the source of every public algorithm list, and each provider has the algorithms routed to it', () => {
+    assert.deepEqual(algorithmsFor('jws-verify'), [...ASYMMETRIC_JWS_ALGS]);
+    assert.deepEqual(algorithmsFor('jws-sign'), [...DPOP_ALGS]);
+    assert.deepEqual(algorithmsFor('jwe-alg'), [...SUPPORTED_JWE_ALGS]);
+    assert.deepEqual(algorithmsFor('jwe-enc'), [...SUPPORTED_JWE_ENCS]);
+    assert.deepEqual(DPOP_ALGS.filter((a) => providerFor('jws-sign', a) === 'iya'), [...BYTE_KEY_ALGS]);
+    assert.deepEqual(DPOP_ALGS.filter((a) => providerFor('jws-sign', a) === 'standard'), [...WEBCRYPTO_ALGS]);
+    for (const row of ALGORITHM_TABLE.filter((r) => r.use === 'jws-verify' && (r.provider === 'iya' || r.otherwise === 'iya'))) {
+      assert.ok(IYA_JWS_ALGS.includes(row.alg), `${row.alg} is routed to iya, which cannot verify it`);
+    }
+  });
+
+  it('chooses by curve where the curve decides, and ML-DSA by what WebCrypto has', async () => {
+    assert.equal(providerFor('jws-verify', 'EdDSA', 'Ed25519'), 'standard');
+    assert.equal(providerFor('jws-verify', 'EdDSA', 'Ed448'), 'iya');
+    for (const crv of ['P-256', 'P-384', 'P-521', 'X25519']) assert.equal(providerFor('jwe-alg', 'ECDH-ES+A256KW', crv), 'standard');
+    assert.equal(providerFor('jwe-alg', 'ECDH-ES', 'X448'), 'iya');
+    assert.equal(providerFor('jwe-alg', 'RSA-OAEP-256'), 'standard');
+    assert.equal(providerFor('jwe-alg', 'HPKE-0', 'P-256'), 'iya');
+    assert.equal(providerFor('jws-verify', 'ML-DSA-65', undefined, { webCrypto: true }), 'standard');
+    assert.equal(providerFor('jws-verify', 'ML-DSA-65', undefined, { webCrypto: false }), 'iya');
+    assert.equal(providerFor('jws-verify', 'HS256'), undefined);
+    assert.equal(providerFor('jwe-alg', 'RSA1_5'), undefined);
+    assert.equal(await webCryptoHas('RS256'), false, 'only ML-DSA is probed');
+  });
+});
+
+describe('the iya ML-DSA fallback (what a browser without WebCrypto ML-DSA runs)', () => {
+  for (const alg of ['ML-DSA-44', 'ML-DSA-65', 'ML-DSA-87']) {
+    it(`${alg}: verifies the iya-sts vector, refuses the altered ones`, async () => {
+      for (const [name, ok] of [[alg, true], [`${alg}--payload-altered`, false], [`${alg}--sig-flipped`, false], [`${alg}--wrong-key`, false]]) {
+        const v = jws(name);
+        const [h, p, s] = v.token.split('.');
+        const key = v.jwks.keys.find((k) => k.kid === v.header.kid) ?? v.jwks.keys[0];
+        assert.equal(await verifySignature(alg, key, new TextEncoder().encode(`${h}.${p}`), base64url.decode(s)), ok, name);
+      }
+    });
+  }
+});
+
+describe('ECDH-ES on the curves iya-sts sends none of', () => {
+  const x448 = () => {
+    const jwk = generateKeyPairSync('x448').privateKey.export({ format: 'jwk' });
+    return { ...jwk, use: 'enc', kid: 'x448-test' };
+  };
+
+  for (const alg of ['ECDH-ES', 'ECDH-ES+A128KW', 'ECDH-ES+A256KW']) {
+    it(`${alg} with X448 (iya): decrypts, and the wrong key fails with the one error`, async () => {
+      const priv = x448();
+      const token = await encryptX448('hello x448', publicEncryptionJwk(priv), alg);
+      const { plaintext } = await decryptCompactJwe(token, [priv]);
+      assert.equal(new TextDecoder().decode(plaintext), 'hello x448');
+      await assert.rejects(decryptCompactJwe(token, [x448()]), (e) => e.code === 'jwe_decryption_failed' && e.message === JWE_DECRYPT_FAILED);
+    });
+  }
+
+  for (const [alg, crv] of [['ECDH-ES', 'X25519'], ['ECDH-ES+A256KW', 'X25519'], ['ECDH-ES+A256KW', 'P-384'], ['ECDH-ES+A128KW', 'P-521']]) {
+    it(`${alg} with ${crv} (jose): decrypts, and the wrong key fails with the one error`, async () => {
+      const make = () => {
+        const kp = crv === 'X25519' ? generateKeyPairSync('x25519') : generateKeyPairSync('ec', { namedCurve: crv });
+        return { ...kp.privateKey.export({ format: 'jwk' }), use: 'enc' };
+      };
+      const priv = make();
+      const token = await new CompactEncrypt(new TextEncoder().encode('hello'))
+        .setProtectedHeader({ alg, enc: 'A256GCM' }).encrypt(await importJWK(publicEncryptionJwk(priv), alg));
+      assert.equal(new TextDecoder().decode((await decryptCompactJwe(token, [priv])).plaintext), 'hello');
+      await assert.rejects(decryptCompactJwe(token, [make()]), (e) => e.code === 'jwe_decryption_failed' && e.message === JWE_DECRYPT_FAILED);
+    });
+  }
+
+  it('refuses an ephemeral key carrying a private member, or on another curve, with the one error', async () => {
+    const priv = { ...generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey.export({ format: 'jwk' }), use: 'enc' };
+    const other = generateKeyPairSync('ec', { namedCurve: 'P-384' }).privateKey.export({ format: 'jwk' });
+    const token = await new CompactEncrypt(new TextEncoder().encode('x')).setProtectedHeader({ alg: 'ECDH-ES', enc: 'A256GCM' })
+      .encrypt(await importJWK(publicEncryptionJwk(priv), 'ECDH-ES'));
+    const [h, ...rest] = token.split('.');
+    const header = JSON.parse(Buffer.from(h, 'base64url').toString());
+    for (const epk of [{ ...header.epk, d: priv.d }, { kty: 'EC', crv: 'P-384', x: other.x, y: other.y }]) {
+      const forged = [Buffer.from(JSON.stringify({ ...header, epk })).toString('base64url'), ...rest].join('.');
+      await assert.rejects(decryptCompactJwe(forged, [priv]), (e) => e.code === 'jwe_decryption_failed' && e.message === JWE_DECRYPT_FAILED);
+    }
+  });
+});
+
+describe('both providers at once', () => {
+  it('verifies and decrypts standard and iya algorithms concurrently, all started by one barrier', async () => {
+    const valid = ['RS256', 'PS384', 'ES256', 'ES512', 'EdDSA-ed25519', 'ML-DSA-65', 'ES256K', 'EdDSA-ed448', 'SLH-DSA-SHA2-128s', 'ML-DSA-65-ES256-draft07', 'ML-DSA-87-Ed448-draft03'];
+    const invalid = ['RS256--sig-flipped', 'ES256--wrong-key', 'ES256K--payload-altered', 'EdDSA-ed448--sig-flipped', 'ML-DSA-44-ES256-draft07--trad-half-corrupted'];
+    const decrypting = readdirSync(jweDir).filter((f) => /^(RSA-OAEP-256__A256GCM|ECDH-ES\+A256KW__A256GCM|ECDH-ES__A256GCM|ML-KEM-768__A256GCM|ML-KEM-1024\+A256KW__A256GCM|HPKE-0|HPKE-10-KE__A256GCM|HPKE-15-KE__A256GCM)\.json$/.test(f))
+      .map((f) => f.replace(/\.json$/, ''));
+    assert.equal(decrypting.length, 8);
+    const x448Key = { ...generateKeyPairSync('x448').privateKey.export({ format: 'jwk' }), use: 'enc' };
+    const x448Token = await encryptX448('concurrent', publicEncryptionJwk(x448Key), 'ECDH-ES+A192KW');
+
+    /** @type {Array<() => Promise<void>>} */
+    const jobs = [];
+    for (const name of valid) {
+      const v = jws(name);
+      jobs.push(async () => {
+        const { payload } = await verifyJwt(v.token, createLocalJWKSet(v.jwks), { algorithms: [v.alg] });
+        assert.equal(payload.jti, v.payload.jti, name);
+      });
+    }
+    for (const name of invalid) {
+      const v = jws(name);
+      jobs.push(() => assert.rejects(verifyJwt(v.token, createLocalJWKSet(v.jwks), { algorithms: [v.alg] }), (e) => e instanceof errors.JOSEError, name));
+    }
+    for (const name of decrypting) {
+      const v = jwe(name);
+      jobs.push(async () => {
+        const { plaintext } = await decryptCompactJwe(v.jwe, [v.recipient_private_jwk]);
+        assert.equal(new TextDecoder().decode(plaintext), v.plaintext, name);
+      });
+      jobs.push(() => assert.rejects(decryptCompactJwe(v.jwe, [v.recipient_public_jwk]), (e) => e.message === JWE_DECRYPT_FAILED, `${name} public key`));
+    }
+    jobs.push(async () => {
+      assert.equal(new TextDecoder().decode((await decryptCompactJwe(x448Token, [x448Key])).plaintext), 'concurrent');
+    });
+
+    // Every job, eight times over, waits at the barrier; the last to arrive releases them all at once.
+    const rounds = 8;
+    const total = jobs.length * rounds;
+    let arrived = 0;
+    let release;
+    const barrier = new Promise((resolve) => { release = resolve; });
+    const arrive = () => {
+      arrived += 1;
+      if (arrived === total) release();
+      return barrier;
+    };
+    const results = await Promise.allSettled(Array.from({ length: rounds }, () => jobs).flat().map(async (job) => {
+      await arrive();
+      await job();
+    }));
+    const failures = results.filter((r) => r.status === 'rejected');
+    assert.equal(failures.length, 0, failures.map((f) => String(f.reason?.message ?? f.reason)).join('\n'));
+    assert.equal(results.length, total);
+  });
+});
