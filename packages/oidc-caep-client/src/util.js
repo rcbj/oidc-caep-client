@@ -20,19 +20,6 @@ export function fromBase64url(value) {
   return out;
 }
 
-const SECRET_MEMBERS = new Set(['client_secret', 'registration_access_token', 'access_token', 'refresh_token', 'id_token']);
-
-/**
- * A copy of a response object with every secret member replaced by "[redacted]", for an error to carry:
- * an error is logged and reported, and must never hold a secret or a token.
- * @param {unknown} value
- * @returns {unknown}
- */
-export function redactSecrets(value) {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
-  return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, SECRET_MEMBERS.has(k) && v !== undefined ? '[redacted]' : v]));
-}
-
 /** UTF-8 bytes of a string. */
 export function utf8(value) {
   return encoder.encode(value);

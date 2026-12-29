@@ -91,7 +91,7 @@ describe('token cache: encrypted entries', () => {
   it('the default memory store keeps an envelope under a hashed slot, and nothing readable', async () => {
     const map = new Map();
     const store = new MemoryTokenStore({ map });
-    await store.set('session-123', TokenSet.from(TOKENS).toStorable());
+    await store.setAsync('session-123', TokenSet.from(TOKENS).toStorable());
     assert.equal(map.size, 1);
     const [[slot, envelope]] = map;
     assert.notEqual(slot, 'session-123');
@@ -101,8 +101,8 @@ describe('token cache: encrypted entries', () => {
     assert.equal(Buffer.from(envelope.nonce, 'base64url').length, 12);
     const dump = JSON.stringify([...map]) + inspect(map, { depth: 9 });
     for (const secret of ['AT-secret', 'RT-secret', 'ID-secret', 'session-123']) assert.ok(!dump.includes(secret), secret);
-    assert.equal((await store.get('session-123')).access_token, TOKENS.access_token);
-    assert.equal((await store.get('session-124')), undefined);
+    assert.equal((await store.getAsync('session-123')).access_token, TOKENS.access_token);
+    assert.equal((await store.getAsync('session-124')), undefined);
   });
 
   it('a fresh nonce for every write', async () => {
@@ -110,7 +110,7 @@ describe('token cache: encrypted entries', () => {
     const store = new MemoryTokenStore({ map });
     const nonces = new Set();
     for (let i = 0; i < 50; i++) {
-      await store.set('k', { i });
+      await store.setAsync('k', { i });
       nonces.add([...map.values()][0].nonce);
     }
     assert.equal(nonces.size, 50);
@@ -120,8 +120,8 @@ describe('token cache: encrypted entries', () => {
     const provider = new RandomCacheKeyProvider();
     const map = new Map();
     const store = new MemoryTokenStore({ map, cacheKeyProvider: provider });
-    await store.set('a', { x: 1 });
-    await store.set('b', { x: 2 });
+    await store.setAsync('a', { x: 1 });
+    await store.setAsync('b', { x: 2 });
     const slotA = await store.slotOf('a');
     const slotB = await store.slotOf('b');
 
@@ -130,29 +130,29 @@ describe('token cache: encrypted entries', () => {
     const ct = Buffer.from(env.ct, 'base64url');
     ct[0] ^= 1;
     map.set(slotA, { ...env, ct: ct.toString('base64url') });
-    assert.equal(await store.get('a'), undefined);
+    assert.equal(await store.getAsync('a'), undefined);
     assert.equal(map.has(slotA), false, 'deleted');
 
     // Moved from slot b to slot a: the slot is in the authenticated data.
     map.set(slotA, map.get(slotB));
-    assert.equal(await store.get('a'), undefined);
-    assert.equal(await store.get('b').then((v) => v.x), 2);
+    assert.equal(await store.getAsync('a'), undefined);
+    assert.equal(await store.getAsync('b').then((v) => v.x), 2);
 
     // Another namespace over the same map and key.
     const other = new MemoryTokenStore({ map, cacheKeyProvider: provider, namespace: 'elsewhere' });
-    assert.equal(await other.get('b'), undefined);
+    assert.equal(await other.getAsync('b'), undefined);
 
     // Another key.
-    await store.set('c', { x: 3 });
+    await store.setAsync('c', { x: 3 });
     const stranger = new MemoryTokenStore({ map, cacheKeyProvider: new RandomCacheKeyProvider() });
     map.set(await stranger.slotOf('c'), map.get(await store.slotOf('c')));
-    assert.equal(await stranger.get('c'), undefined);
+    assert.equal(await stranger.getAsync('c'), undefined);
 
     // A version swapped outside the ciphertext.
-    await store.set('d', { x: 4 });
+    await store.setAsync('d', { x: 4 });
     const slotD = await store.slotOf('d');
     map.set(slotD, { ...map.get(slotD), version: 1 });
-    assert.equal(await store.get('d'), undefined);
+    assert.equal(await store.getAsync('d'), undefined);
   });
 
   it('a legacy plaintext entry is no session when a key is configured, and is deleted', async () => {
@@ -160,7 +160,7 @@ describe('token cache: encrypted entries', () => {
     const store = new MemoryTokenStore({ map });
     const slot = await store.slotOf('k');
     map.set(slot, { v: 1, version: 5, createdAt: 0, lastUsedAt: 0, value: TOKENS });
-    assert.equal(await store.get('k'), undefined);
+    assert.equal(await store.getAsync('k'), undefined);
     assert.equal(map.size, 0);
     map.set(slot, TOKENS);
     assert.equal(await store.getEntry('k'), undefined);
@@ -188,14 +188,14 @@ describe('token cache: key providers and slots', () => {
     const index = bytes(32, 9);
     const map = new Map();
     const v1 = new MemoryTokenStore({ map, cacheKeyProvider: new StaticCacheKeyProvider({ k1: bytes(32, 1) }, 'k1', index) });
-    await v1.set('old', { n: 1 });
+    await v1.setAsync('old', { n: 1 });
     const v2 = new MemoryTokenStore({ map, cacheKeyProvider: new StaticCacheKeyProvider({ k2: bytes(32, 2), k1: bytes(32, 1) }, 'k2', index) });
-    assert.equal((await v2.get('old')).n, 1, 'the old entry is still readable');
-    await v2.set('new', { n: 2 });
+    assert.equal((await v2.getAsync('old')).n, 1, 'the old entry is still readable');
+    await v2.setAsync('new', { n: 2 });
     assert.equal(map.get(await v2.slotOf('new')).kid, 'k2');
     const v3 = new MemoryTokenStore({ map, cacheKeyProvider: new StaticCacheKeyProvider({ k2: bytes(32, 2) }, 'k2', index) });
-    assert.equal((await v3.get('new')).n, 2);
-    assert.equal(await v3.get('old'), undefined, 'k1 is gone: the entry is no session');
+    assert.equal((await v3.getAsync('new')).n, 2);
+    assert.equal(await v3.getAsync('old'), undefined, 'k1 is gone: the entry is no session');
   });
 
   it('a callback provider (a KMS behind it) may answer raw bytes, asynchronously', async () => {
@@ -206,8 +206,8 @@ describe('token cache: key providers and slots', () => {
       indexKey: async () => bytes(32, 4),
     };
     const store = new MemoryTokenStore({ cacheKeyProvider: provider });
-    await store.set('x', { ok: true });
-    assert.equal((await store.get('x')).ok, true);
+    await store.setAsync('x', { ok: true });
+    assert.equal((await store.getAsync('x')).ok, true);
   });
 
   it('refuses keys of the wrong size', () => {
@@ -226,16 +226,16 @@ describe('token cache: key providers and slots', () => {
       const app = { get: (k) => backing.get(k), set: (k, v) => { backing.set(k, v); }, delete: (k) => { backing.delete(k); } };
       const s1 = asSealedStore(app);
       asSealedStore(app);
-      await s1.set('sid-1', { a: 1 });
+      await s1.setAsync('sid-1', { a: 1 });
       assert.equal(warnings.length, 1);
       assert.match(warnings[0], /cacheKeyProvider/);
       const [[slot, record]] = backing;
       assert.equal(slot, createHash('sha256').update('sid-1').digest('base64url'));
       assert.deepEqual(record.value, { a: 1 });
-      assert.equal((await s1.get('sid-1')).a, 1);
+      assert.equal((await s1.getAsync('sid-1')).a, 1);
       // With a provider the same store holds envelopes, and no warning.
       const sealed = asSealedStore(app, { cacheKeyProvider: new RandomCacheKeyProvider() });
-      await sealed.set('sid-2', { b: 2 });
+      await sealed.setAsync('sid-2', { b: 2 });
       assert.equal(warnings.length, 1);
       assert.ok('ct' in backing.get(await sealed.slotOf('sid-2')));
     } finally {
@@ -258,11 +258,11 @@ describe('token cache: key providers and slots', () => {
       },
     };
     const store = asSealedStore(app, { cacheKeyProvider: new RandomCacheKeyProvider() });
-    await store.set('k', { n: 1 });
+    await store.setAsync('k', { n: 1 });
     const entry = await store.getEntry('k');
-    assert.equal(await store.compareAndSet('k', entry.version - 1, { n: 2 }), false);
+    assert.equal(await store.compareAndSet('k', 'AAAAAAAAAAAAAAAA.1', { n: 2 }), false);
     assert.equal(await store.compareAndSet('k', entry.version, { n: 2 }), true);
-    assert.equal((await store.get('k')).n, 2);
+    assert.equal((await store.getAsync('k')).n, 2);
     assert.ok(calls.length >= 2);
   });
 });
@@ -270,24 +270,45 @@ describe('token cache: key providers and slots', () => {
 describe('token cache: compare-and-set', () => {
   it('versions only increase, and a compare-and-set never resurrects a deleted entry', async () => {
     const store = new MemoryTokenStore();
-    await store.set('k', { n: 1 });
+    await store.setAsync('k', { n: 1 });
     const a = await store.getEntry('k');
-    await store.set('k', { n: 2 });
+    await store.setAsync('k', { n: 2 });
     const b = await store.getEntry('k');
-    assert.ok(b.version > a.version);
+    const [genA, nA] = a.version.split('.');
+    const [genB, nB] = b.version.split('.');
+    assert.equal(genB, genA, 'one entry keeps its generation');
+    assert.equal(Number(nB), Number(nA) + 1);
     assert.equal(await store.compareAndSet('k', a.version, { n: 'stale' }), false);
-    await store.delete('k');
+    await store.deleteAsync('k');
     assert.equal(await store.compareAndSet('k', b.version, { n: 'ghost' }), false);
-    assert.equal(await store.get('k'), undefined);
-    await store.set('k', { n: 3 });
-    assert.ok((await store.getEntry('k')).version > b.version, 'a new entry starts past the deleted one');
+    assert.equal(await store.getAsync('k'), undefined);
+  });
+
+  it('read, delete, create again: a compare-and-set against the old version fails and leaves the new entry', async () => {
+    // A refresh in another tab read the entry; the person signed out and in again; the refresh writes back.
+    const provider = new RandomCacheKeyProvider();
+    const map = new Map();
+    const refresher = new MemoryTokenStore({ map, cacheKeyProvider: provider });
+    const signer = new MemoryTokenStore({ map, cacheKeyProvider: provider });
+    for (let round = 0; round < 200; round++) {
+      await signer.setAsync('acct', { rt: `old-${round}` });
+      const seen = await refresher.getEntry('acct');
+      await signer.deleteAsync('acct');
+      await signer.setAsync('acct', { rt: `new-${round}` });
+      const fresh = await signer.getEntry('acct');
+      assert.notEqual(fresh.version, seen.version);
+      assert.notEqual(fresh.version.split('.')[0], seen.version.split('.')[0], 'a new entry gets a new generation');
+      assert.equal(await refresher.compareAndSet('acct', seen.version, { rt: 'revoked-tokens' }), false);
+      assert.equal(await refresher.deleteIf('acct', seen.version), false);
+      assert.equal((await signer.getAsync('acct')).rt, `new-${round}`);
+    }
   });
 
   it('barrier-started writers over two store instances on one backing map: exactly one wins each round', async () => {
     const provider = new RandomCacheKeyProvider();
     const map = new Map();
     const stores = [new MemoryTokenStore({ map, cacheKeyProvider: provider }), new MemoryTokenStore({ map, cacheKeyProvider: provider })];
-    await stores[0].set('k', { round: -1 });
+    await stores[0].setAsync('k', { round: -1 });
     for (let round = 0; round < 25; round++) {
       const seen = await stores[1].getEntry('k');
       let release;
@@ -299,7 +320,7 @@ describe('token cache: compare-and-set', () => {
       release();
       const results = await Promise.all(writers);
       assert.equal(results.filter(Boolean).length, 1, `round ${round}`);
-      assert.equal((await stores[0].get('k')).round, round);
+      assert.equal((await stores[0].getAsync('k')).round, round);
     }
   });
 
@@ -308,7 +329,7 @@ describe('token cache: compare-and-set', () => {
     const provider = new RandomCacheKeyProvider();
     const one = new WebStorageTokenStore({ storage, cacheKeyProvider: provider });
     const two = new WebStorageTokenStore({ storage, cacheKeyProvider: provider });
-    await one.set('k', { n: 0 });
+    await one.setAsync('k', { n: 0 });
     for (let round = 1; round <= 10; round++) {
       const seen = await two.getEntry('k');
       const results = await Promise.all(Array.from({ length: 8 }, (_, i) => (i % 2 ? one : two).compareAndSet('k', seen.version, { n: round })));
@@ -328,8 +349,8 @@ describe('token cache: the IndexedDB-held key', () => {
       const provider = new IndexedDBCacheKeyProvider({ database: 'none' });
       assert.equal(await provider.isPersistent(), false);
       const store = new WebStorageTokenStore({ storage: fakeStorage(), cacheKeyProvider: provider });
-      await store.set('k', { ok: 1 });
-      assert.equal((await store.get('k')).ok, 1);
+      await store.setAsync('k', { ok: 1 });
+      assert.equal((await store.getAsync('k')).ok, 1);
       assert.deepEqual(logged, []);
     } finally {
       Object.assign(console, { warn, error, log });
@@ -346,8 +367,8 @@ describe('token cache: the IndexedDB-held key', () => {
       installIndexedDB(idb);
       const provider = new IndexedDBCacheKeyProvider({ database: `fail-${name}` });
       const store = new WebStorageTokenStore({ storage: fakeStorage(), cacheKeyProvider: provider });
-      await store.set('k', { name });
-      assert.equal((await store.get('k')).name, name, name);
+      await store.setAsync('k', { name });
+      assert.equal((await store.getAsync('k')).name, name, name);
       if (name !== 'forgets') assert.equal(await provider.isPersistent(), false, name);
     }
   });
@@ -364,15 +385,15 @@ describe('token cache: the IndexedDB-held key', () => {
     assert.ok(held.keys[held.current] instanceof CryptoKey);
     assert.equal(held.keys[held.current].extractable, false);
     assert.equal(held.indexKey.extractable, false);
-    await new WebStorageTokenStore({ storage, cacheKeyProvider: tab1 }).set('k', { from: 'tab1' });
-    assert.equal((await new WebStorageTokenStore({ storage, cacheKeyProvider: tab2 }).get('k')).from, 'tab1', 'both tabs loaded one key');
+    await new WebStorageTokenStore({ storage, cacheKeyProvider: tab1 }).setAsync('k', { from: 'tab1' });
+    assert.equal((await new WebStorageTokenStore({ storage, cacheKeyProvider: tab2 }).getAsync('k')).from, 'tab1', 'both tabs loaded one key');
     const reloaded = new IndexedDBCacheKeyProvider({ database: 'keys-ok' });
-    assert.equal((await new WebStorageTokenStore({ storage, cacheKeyProvider: reloaded }).get('k')).from, 'tab1');
+    assert.equal((await new WebStorageTokenStore({ storage, cacheKeyProvider: reloaded }).getAsync('k')).from, 'tab1');
     // Rotation in one tab: the other reads the new key's entries.
     await tab1.rotate();
-    await new WebStorageTokenStore({ storage, cacheKeyProvider: tab1 }).set('k2', { from: 'rotated' });
-    assert.equal((await new WebStorageTokenStore({ storage, cacheKeyProvider: tab2 }).get('k2')).from, 'rotated');
-    assert.equal((await new WebStorageTokenStore({ storage, cacheKeyProvider: tab2 }).get('k')).from, 'tab1');
+    await new WebStorageTokenStore({ storage, cacheKeyProvider: tab1 }).setAsync('k2', { from: 'rotated' });
+    assert.equal((await new WebStorageTokenStore({ storage, cacheKeyProvider: tab2 }).getAsync('k2')).from, 'rotated');
+    assert.equal((await new WebStorageTokenStore({ storage, cacheKeyProvider: tab2 }).getAsync('k')).from, 'tab1');
   });
 
   it('IndexedDBTokenStore keeps envelopes and its compare-and-set is one transaction', async () => {
@@ -381,44 +402,44 @@ describe('token cache: the IndexedDB-held key', () => {
     const provider = new IndexedDBCacheKeyProvider({ database: 'keys-tok' });
     const a = new IndexedDBTokenStore({ database: 'tok', cacheKeyProvider: provider });
     const b = new IndexedDBTokenStore({ database: 'tok', cacheKeyProvider: provider });
-    await a.set('acct', TokenSet.from(TOKENS).toStorable());
+    await a.setAsync('acct', TokenSet.from(TOKENS).toStorable());
     const raw = [...idb.dbs.get('tok').get('tokens').values()][0];
     assert.ok(!JSON.stringify(raw).includes('secret'));
     const seen = await b.getEntry('acct');
     const results = await Promise.all(Array.from({ length: 6 }, (_, i) => (i % 2 ? a : b).compareAndSet('acct', seen.version, { i })));
     assert.equal(results.filter(Boolean).length, 1);
-    await a.delete('acct');
-    assert.equal(await b.get('acct'), undefined);
+    await a.deleteAsync('acct');
+    assert.equal(await b.getAsync('acct'), undefined);
   });
 });
 
 describe('token cache: authorization transactions', () => {
   it('in memory: encrypted under a hashed state, taken once', async () => {
     const store = new TransactionStore({ storage: null });
-    await store.set('state-1', { state: 'state-1', codeVerifier: 'verifier-secret', createdAt: Date.now() });
-    assert.equal((await store.take('state-1')).codeVerifier, 'verifier-secret');
-    assert.equal(await store.take('state-1'), undefined);
+    await store.setAsync('state-1', { state: 'state-1', codeVerifier: 'verifier-secret', createdAt: Date.now() });
+    assert.equal((await store.takeAsync('state-1')).codeVerifier, 'verifier-secret');
+    assert.equal(await store.takeAsync('state-1'), undefined);
   });
 
   it('in sessionStorage with an IndexedDB key: nothing readable, and readable after the redirect', async () => {
     installIndexedDB(fakeIndexedDB());
     const storage = fakeStorage();
     const provider = new IndexedDBCacheKeyProvider({ database: 'txn' });
-    await new TransactionStore({ storage, cacheKeyProvider: provider }).set('st', { state: 'st', codeVerifier: 'verifier-secret', nonce: 'n-secret', createdAt: Date.now() });
+    await new TransactionStore({ storage, cacheKeyProvider: provider }).setAsync('st', { state: 'st', codeVerifier: 'verifier-secret', nonce: 'n-secret', createdAt: Date.now() });
     const [[k, v]] = storage.map;
     assert.ok(!k.endsWith(':st'), 'the slot is a hash of the state');
     assert.ok(!v.includes('secret'));
     const afterRedirect = new TransactionStore({ storage, cacheKeyProvider: new IndexedDBCacheKeyProvider({ database: 'txn' }) });
     afterRedirect.sweep(60_000);
     assert.equal(storage.map.size, 1, 'sweep reads createdAt without decrypting');
-    assert.equal((await afterRedirect.take('st')).codeVerifier, 'verifier-secret');
+    assert.equal((await afterRedirect.takeAsync('st')).codeVerifier, 'verifier-secret');
   });
 
   it('in sessionStorage where IndexedDB does not work: kept as before, so the sign-in still completes', async () => {
     delete globalThis.indexedDB;
     const storage = fakeStorage();
-    await new TransactionStore({ storage, cacheKeyProvider: undefined }).set('st', { state: 'st', createdAt: Date.now() });
-    assert.equal((await new TransactionStore({ storage }).take('st')).state, 'st');
+    await new TransactionStore({ storage, cacheKeyProvider: undefined }).setAsync('st', { state: 'st', createdAt: Date.now() });
+    assert.equal((await new TransactionStore({ storage }).takeAsync('st')).state, 'st');
   });
 });
 
@@ -428,9 +449,9 @@ describe('token cache: redaction', () => {
     const index = bytes(32, 0xab);
     const provider = new StaticCacheKeyProvider({ k1: bytes(32, 0xcd) }, 'k1', index);
     const store = new MemoryTokenStore({ cacheKeyProvider: provider });
-    await store.set('k', ts.toStorable());
+    await store.setAsync('k', ts.toStorable());
     const shown = [
-      inspect(ts, { depth: 9 }), JSON.stringify(ts), String(ts), `${ts}`,
+      inspect(ts, { depth: 9 }), String(ts), `${ts}`,
       inspect(provider, { depth: 9 }), JSON.stringify(provider), String(provider),
       inspect(new RandomCacheKeyProvider()), inspect(new IndexedDBCacheKeyProvider()),
       inspect(store, { depth: 9 }), JSON.stringify(store), String(store),
@@ -439,8 +460,131 @@ describe('token cache: redaction', () => {
     for (const secret of ['AT-secret', 'RT-secret', 'ID-secret', b64u(bytes(32, 0xcd)), b64u(index), 'q83N', 'alice@example.com']) {
       assert.ok(!shown.includes(secret), secret);
     }
-    assert.equal(JSON.parse(JSON.stringify(ts)).access_token, '[redacted]');
+    // toJSON is unchanged, because applications persist token sets with it.
+    assert.equal(JSON.parse(JSON.stringify(ts)).access_token, TOKENS.access_token);
+    assert.deepEqual(TokenSet.from(JSON.parse(JSON.stringify(ts))).claims, ts.claims);
     assert.equal(ts.toStorable().access_token, TOKENS.access_token);
     assert.equal(TokenSet.from(ts.toStorable()).refresh_token, TOKENS.refresh_token);
+  });
+});
+
+describe('token cache: the synchronous methods keep their behaviour', () => {
+  it('MemoryTokenStore get/set/delete are synchronous, and the library encrypts what set() wrote at its next read', async () => {
+    const map = new Map();
+    const store = new MemoryTokenStore({ map });
+    assert.equal(store.set('k', { v: 1 }), undefined);
+    assert.deepEqual(store.get('k'), { v: 1 });
+    assert.equal(store.get('missing'), undefined);
+    assert.deepEqual(store.keys(), ['k']);
+    assert.deepEqual((await store.getEntry('k')).value, { v: 1 }, 'the library reads it');
+    assert.equal(map.has('k'), false, 'and encrypts it: no plaintext left under the key');
+    assert.ok([...map.values()].every((e) => 'ct' in e));
+    assert.equal(store.get('k'), undefined, 'the synchronous path sees plaintext only');
+    assert.deepEqual(store.keys(), ['k'], 'keys() still names it, without the map holding the key');
+    store.set('k', { v: 2 });
+    assert.deepEqual((await store.getAsync('k')).v, 2, 'a later set() wins over the encrypted entry');
+    store.delete('k');
+    assert.equal(await store.getAsync('k'), undefined);
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(map.size, 0, 'delete() removed the encrypted entry too');
+    assert.deepEqual(store.keys(), []);
+  });
+
+  it('keys() names what this instance wrote or read, never a slot', async () => {
+    const store = new MemoryTokenStore();
+    await store.setAsync('acct-1', { a: 1 });
+    await store.setAsync('acct-2', { a: 2 });
+    store.set('plain', { a: 3 });
+    assert.deepEqual(store.keys().sort(), ['acct-1', 'acct-2', 'plain']);
+    await store.deleteAsync('acct-1');
+    assert.deepEqual(store.keys().sort(), ['acct-2', 'plain']);
+  });
+
+  it('WebStorageTokenStore get/set/delete are synchronous and keep their storage format', async () => {
+    const storage = fakeStorage();
+    const store = new WebStorageTokenStore({ storage, cacheKeyProvider: new RandomCacheKeyProvider() });
+    store.set('k', { v: 1 });
+    assert.equal(storage.getItem('oidc-caep-client:tokens:k'), JSON.stringify({ v: 1 }));
+    assert.deepEqual(store.get('k'), { v: 1 });
+    store.delete('k');
+    assert.equal(storage.length, 0);
+    // A session the previous version wrote is found and encrypted.
+    storage.setItem('oidc-caep-client:tokens:old', JSON.stringify(TOKENS));
+    assert.equal((await store.getAsync('old')).access_token, TOKENS.access_token);
+    assert.equal(storage.getItem('oidc-caep-client:tokens:old'), null);
+  });
+
+  it('TransactionStore set/take are synchronous, as before, and takeAsync finds what set() kept', async () => {
+    const store = new TransactionStore({ storage: null });
+    assert.equal(store.set('s1', { state: 's1', createdAt: Date.now() }), undefined);
+    assert.equal(store.take('s1').state, 's1');
+    assert.equal(store.take('s1'), undefined);
+    store.set('s2', { state: 's2', createdAt: Date.now() });
+    assert.equal((await store.takeAsync('s2')).state, 's2');
+    assert.equal(store.take('s2'), undefined);
+  });
+});
+
+describe('token cache: provider failures, unknown keys, and one key per store', () => {
+  it('a provider that throws once leaves the entry, and finds it when it works again', async () => {
+    const keys = { k1: bytes(32, 5) };
+    let failNext = false;
+    const provider = {
+      current: async () => ({ kid: 'k1', key: keys.k1 }),
+      byId: async (kid) => {
+        if (failNext) { failNext = false; throw new Error('KMS unavailable'); }
+        return keys[kid];
+      },
+      indexKey: async () => bytes(32, 6),
+    };
+    const store = new MemoryTokenStore({ cacheKeyProvider: provider });
+    await store.setAsync('k', { ok: 1 });
+    failNext = true;
+    await assert.rejects(store.getEntry('k'), (e) => e.code === 'cache_key_unavailable');
+    assert.equal((await store.getAsync('k')).ok, 1, 'the entry was kept');
+    let indexFails = true;
+    const flaky = { ...provider, indexKey: async () => { if (indexFails) { indexFails = false; throw new Error('down'); } return bytes(32, 6); } };
+    const again = new MemoryTokenStore({ cacheKeyProvider: flaky, map: store.backend.map });
+    await assert.rejects(again.getEntry('k'), (e) => e.code === 'cache_key_unavailable');
+    assert.equal((await again.getAsync('k')).ok, 1);
+  });
+
+  it('an unknown kid is a miss: the entry survives for the process that knows the key', async () => {
+    const index = bytes(32, 8);
+    const map = new Map();
+    const a = new MemoryTokenStore({ map, cacheKeyProvider: new StaticCacheKeyProvider({ k2: bytes(32, 2), k1: bytes(32, 1) }, 'k2', index) });
+    const b = new MemoryTokenStore({ map, cacheKeyProvider: new StaticCacheKeyProvider({ k1: bytes(32, 1) }, 'k1', index) });
+    await a.setAsync('k', { from: 'a' });
+    assert.equal(await b.getAsync('k'), undefined, 'B misses');
+    assert.equal(map.size, 1, 'the entry survives');
+    assert.equal((await a.getAsync('k')).from, 'a', 'A still reads it');
+  });
+
+  it('a tag that does not authenticate, or a malformed envelope, is still deleted', async () => {
+    const map = new Map();
+    const store = new MemoryTokenStore({ map });
+    await store.setAsync('k', { x: 1 });
+    const slot = await store.slotOf('k');
+    map.set(slot, { ...map.get(slot), nonce: '%%%' });
+    assert.equal(await store.getAsync('k'), undefined);
+    assert.equal(map.size, 0);
+  });
+
+  it('the memory store\'s key belongs to the store: two clients over one store read each other\'s entries', async () => {
+    const { TokenManager, AccountManager } = await import('../src/index.js');
+    const client = { dpopKey: undefined, refresh: async () => { throw new Error('unused'); }, revoke: async () => {} };
+    const shared = new MemoryTokenStore();
+    const one = new TokenManager(/** @type {any} */ ({ ...client }), { store: shared, autoRefresh: false });
+    const two = new TokenManager(/** @type {any} */ ({ ...client }), { store: shared, autoRefresh: false });
+    await one.set('sess', new TokenSet(TOKENS));
+    assert.equal((await two.get('sess')).access_token, TOKENS.access_token);
+    const m1 = new AccountManager(/** @type {any} */ ({ ...client }), { store: shared, tabStore: new MemoryTokenStore(), broadcast: false });
+    const m2 = new AccountManager(/** @type {any} */ ({ ...client }), { store: shared, tabStore: new MemoryTokenStore(), broadcast: false });
+    await shared.setAsync('accounts', { accounts: [{ key: 'acct-x', iss: 'https://op', sub: 'x', status: 'tokens-missing', addedAt: 1, lastUsedAt: 1 }] });
+    await m1.init();
+    await m2.init();
+    assert.deepEqual(m1.list().map((a) => a.key), ['acct-x']);
+    assert.deepEqual(m2.list().map((a) => a.key), ['acct-x']);
+    for (const m of [m1, m2, one, two]) m.close();
   });
 });

@@ -14,18 +14,19 @@ What is cached does not change. The ID token, its validated claims and the refre
 
 | Protection | Default | Option |
 |---|---|---|
-| Encryption of `MemoryTokenStore` entries (AES-256-GCM) | **On.** A random key, generated in memory, non-extractable. | `cacheKeyProvider` on the store |
+| Encryption of `MemoryTokenStore` entries (AES-256-GCM) | **On** for what the library stores. The store generates a random non-extractable key in memory, and every client and manager over that store shares it. | `cacheKeyProvider` on the store |
 | Encryption of `WebStorageTokenStore` and `IndexedDBTokenStore` entries | **On.** A non-extractable key kept in IndexedDB. Where IndexedDB is missing or fails, the key is in memory instead, with no error and no warning. | `cacheKeyProvider` on the store |
 | Encryption of sign-in transactions (`TransactionStore`) | **On** in memory (a key in memory), and in sessionStorage where IndexedDB works (the IndexedDB key). Where IndexedDB does not work, a sessionStorage transaction is kept in plaintext, as before. A key in memory would not survive the redirect to the provider, and the sign-in could not complete. | `cacheKeyProvider` (`null`: plaintext) |
 | Encryption of an application-supplied store | **Off.** Entries are plaintext records, and one console warning per page names `cacheKeyProvider`. | `cacheKeyProvider` on `TokenManager` or `AccountManager` |
 | Hashed slot keys | **On.** HMAC-SHA-256 with the provider's index key, or SHA-256 without a provider. | — |
+| Synchronous `get`/`set`/`delete` of `MemoryTokenStore` and `WebStorageTokenStore`, and `TransactionStore#set`/`#take` | **Unchanged**: synchronous and plaintext, under the caller's key. See [Which methods encrypt](#which-methods-encrypt). | — |
 | Idle timeout | **24 hours** | `idleTimeout` (ms; `0` turns it off) |
 | Absolute lifetime | **30 days** from sign-in, kept across refreshes | `absoluteLifetime` (ms; `0` turns it off) |
 | Single-flight refresh, within a tab and across tabs (Web Locks) | **On** | — |
 | Compare-and-set write-back of refreshed tokens | **On** in the built-in stores. An application store uses its `compareAndSet` if it has one. Without one, the library reads, compares and writes, which is not atomic across processes. | `compareAndSet` on the store |
 | Revocation on Shared Signals events | **Off** until the application connects a receiver: `new SSFReceiver({ accounts })` or `accounts.revokeOnSignals(receiver)`. With no receiver, nothing changes. | `accounts`, `revokeOnSignals(receiver, { events })` |
 | DPoP | **Off** (`false`), unchanged. A DPoP-bound token is refused by a resource server that does not accept DPoP. | `dpop: 'auto'`, `'always'` (or `true`), `'never'` (or `false`) |
-| Redaction of tokens and keys in `toString`, `toJSON`, `util.inspect` and errors | **On** | — |
+| Redaction of tokens in `TokenSet#toString` and `util.inspect`; of keys in `toString`, `toJSON` and `util.inspect` of providers, stores and `DPoPKey`; `err.response` not enumerable | **On**. `TokenSet#toJSON` is unchanged. | — |
 | Wiping key and token bytes from memory | Not possible in JavaScript (see [Memory](#memory)). | — |
 
 ## Encrypted entries
@@ -33,7 +34,7 @@ What is cached does not change. The ID token, its validated claims and the refre
 Every entry a store of this library holds is an envelope:
 
 ```json
-{ "v": 1, "kid": "…", "nonce": "…", "ct": "…", "version": 1767052800000000 }
+{ "v": 1, "kid": "…", "nonce": "…", "ct": "…", "version": "q3V0bS1nZW4tOTZi.3" }
 ```
 
 - `ct` is AES-256-GCM ciphertext with its 16-byte tag, from WebCrypto. There is no hand-written cipher.
@@ -41,8 +42,29 @@ Every entry a store of this library holds is an envelope:
 - `kid` names the key the entry was written with.
 - The additional authenticated data is the UTF-8 of `iya-token-cache/v1`, the store's namespace, the hashed slot key and the `kid`. Each is prefixed with its length as 4 bytes, big-endian. An entry copied to another slot, another store or another key does not decrypt.
 - The plaintext holds the value with its `version`, `createdAt` and `lastUsedAt`. `version` is also kept outside, so a store can compare-and-set without decrypting. The two must match.
+- `version` is `<generation>.<counter>`. A new entry gets a random 96-bit generation and counter 1, and each write of it raises the counter. A slot that is deleted and written again never comes back to an earlier version, whichever process wrote it. A refresh that read the entry before a sign-out and a new sign-in therefore cannot compare-and-set over the new entry.
 
-An entry that does not decrypt or authenticate is deleted and treated as no session. That covers a tampered entry, one written by a key the provider no longer has, and a legacy plaintext entry. The person signs in again. The application never has to handle an error for it.
+An entry whose tag does not authenticate, or that is not an envelope, is deleted and treated as no session. That covers a tampered or moved entry, and a plaintext record in a slot when a key is configured. The person signs in again. The application never has to handle an error for it.
+
+Two cases keep the entry:
+
+- **An unknown `kid`** is a miss. During a rolling rotation another process may already have the key. The entry stays, and the process that knows the key still reads it.
+- **A provider that throws or rejects**, for example a key management service outage, is reported as `OIDCClientError` with code `cache_key_unavailable`. The entry is left as it is, and the next read after the provider recovers finds it.
+
+## Which methods encrypt
+
+WebCrypto is asynchronous, so encryption is in the asynchronous methods: `getAsync`, `setAsync`, `deleteAsync`, `getEntry`, `compareAndSet` and `deleteIf`. The library uses only these.
+
+`MemoryTokenStore` and `WebStorageTokenStore` keep their synchronous `get`, `set` and `delete`, with the same signatures and storage format as before. That path is plaintext, under the caller's own key:
+
+- `get` returns what was written through `set`. What the library wrote is encrypted. Read it with `getAsync`.
+- The first time the library reads a key that has a plaintext value, it encrypts the value into its slot and removes the plaintext. This includes a session written by the previous version of the library.
+- `delete` removes both the plaintext value and the encrypted entry.
+- `MemoryTokenStore#keys()` returns the caller's keys as before. Keys written through `set` are taken from the map. Keys the instance encrypted or read are remembered in memory, because the map holds only their hashed slots. An entry that another instance wrote into a shared `map` is listed once this instance has read it.
+
+`IndexedDBTokenStore` and an application store wrapped by the library were asynchronous already, so their `get`, `set` and `delete` are the encrypted path.
+
+`TransactionStore#set` and `#take` stay synchronous and plaintext, under `state`. The client uses `setAsync` and `takeAsync`, which encrypt. `takeAsync` also finds a transaction that `set` kept. An application `transactionStore` with only `set` and `take` still works.
 
 The key encrypts what is stored. Script running in the page can still ask the key to decrypt while the page is open, because it is the page's key. Encryption keeps tokens out of storage dumps, heap snapshots of the memory store, and copies of the browser profile. For tokens that are useless to anyone who steals them, also turn on DPoP.
 
@@ -80,7 +102,7 @@ const accounts = new AccountManager(client, {
 
 A store is never keyed by the raw id (an account key or a session id). The slot is `base64url(HMAC-SHA-256(indexKey, id))`, or `base64url(SHA-256(id))` for an application store without a provider. The same applies to the sign-in transactions, which are keyed by a hash of `state`, and to the names of the Web Locks a refresh takes.
 
-**Upgrading changes the slot keys.** Entries written by an earlier version are not found, so a session kept in a persistent store signs in once again after the upgrade.
+Upgrading changes the slot keys. The library's own stores find a session the previous version wrote under its raw key, then encrypt it into its slot. An **application-supplied** store's earlier entries are found the same way. Only a session the library cannot read back under its old key signs in once again.
 
 ## Lifetimes
 
@@ -106,16 +128,14 @@ const receiver = new SSFReceiver({ transmitterIssuer, accounts, eventsRequested:
 // or: accounts.revokeOnSignals(receiver)
 ```
 
-With the receiver connected, these events end every account whose identity the event's subject matches. The account's tokens are deleted through the shared store, so every tab sees the change. A subject that names a session (`complex` with `session`) matches only the account signed in with that `sid`.
+With the receiver connected, each event acts on every account whose identity the event's subject matches. The change goes through the shared store, so every tab sees it. A subject that names a session (`complex` with `session`) matches only the account signed in with that `sid`.
 
-| Event | What happens (`SIGNAL_REVOCATIONS`) |
+| Event | What happens by default (`SIGNAL_REVOCATIONS`) |
 |---|---|
-| CAEP `session-revoked` | The account is ended. |
-| CAEP `credential-change` | The account is ended. |
-| CAEP `token-claims-change` | The tokens are deleted. The account becomes `tokens-missing`, and `resume()` gets tokens with the new claims. |
-| RISC `sessions-revoked`, `account-disabled`, `account-purged`, `credential-compromise`, `identifier-changed` | The account is ended. |
+| CAEP `session-revoked`; RISC `sessions-revoked`, `account-disabled`, `account-purged`, `credential-compromise` | The account is ended, and its tokens are deleted. |
+| CAEP `credential-change`, `token-claims-change`; RISC `identifier-changed` | Only the cached tokens are deleted. The account stays listed as `tokens-missing`, and `resume()` gets new tokens from the provider without a screen, while the person's session there lasts. |
 
-The handlers run beside the application's own handlers. Pass `{ events }` to `revokeOnSignals` to choose a different set. A RISC event arrives only if the stream asked for it (`eventsRequested`).
+To have one of the second group end the account, name it in `endOn`: `new SSFReceiver({ accounts, endOn: [CAEP.CREDENTIAL_CHANGE] })` or `accounts.revokeOnSignals(receiver, { endOn: [...] })`. The handlers run beside the application's own handlers. Pass `{ events }` to `revokeOnSignals` to choose a different set. A RISC event arrives only if the stream asked for it (`eventsRequested`).
 
 ## DPoP
 
@@ -131,11 +151,9 @@ With DPoP on, a public client's refresh tokens are bound to the key too (RFC 944
 
 ## Redaction
 
-`JSON.stringify(tokenSet)`, `String(tokenSet)` and `util.inspect(tokenSet)` show `"[redacted]"` in place of each token, and leave out the claims. To keep a token set, use `toStorable()`. `TokenSet.from()` reads it back.
+`String(tokenSet)`, template strings and `util.inspect(tokenSet)` (so `console.log` in Node.js) show `"[redacted]"` in place of each token, and leave out the claims. `toJSON()` is unchanged and returns every member, tokens included, because applications persist token sets with `JSON.stringify` and read them back with `TokenSet.from()`. Never log `JSON.stringify(tokenSet)`. `toStorable()` returns the same as `toJSON()`.
 
-Key providers, stores and `DPoPKey` print as their class name or their public half only. Error messages do not name a cache key. The `response` an error carries has `client_secret`, `registration_access_token` and any token replaced by `"[redacted]"`.
-
-**Upgrade note:** `TokenSet#toJSON()` used to return every member. Code that saved token sets with `JSON.stringify` must use `toStorable()` now. `TransactionStore#set` and `#take` return promises, so an application `transactionStore` may be asynchronous too.
+Key providers, stores and `DPoPKey` show their class name or their public half only, in `toJSON` too. Error messages do not name a cache key or include a response body. The `response` an error carries is unchanged, but it is not enumerable, so `util.inspect`, `JSON.stringify` and error reporters do not show it. Read `err.response` to get it.
 
 ## Memory
 

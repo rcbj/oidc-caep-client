@@ -10,7 +10,7 @@ import { codeChallengeS256, generateCodeVerifier, randomToken } from './pkce.js'
 import { registerClient } from './registration.js';
 import { TransactionStore } from './stores.js';
 import { TokenSet } from './token-set.js';
-import { base64url, digest, Emitter, isSecureUrl, redactSecrets, timingSafeEqual } from './util.js';
+import { base64url, digest, Emitter, isSecureUrl, timingSafeEqual } from './util.js';
 
 /**
  * JWT `typ` values that mark a token as something other than an ID token. Presenting one of them as an
@@ -174,7 +174,7 @@ export class OIDCClient extends Emitter {
     });
     if (registration.client_secret) {
       // A confidential registration is not what was asked for, and this client would ignore the secret.
-      throw new ValidationError('The OP registered a confidential client (it issued a client_secret); only public clients are supported', { code: 'registration_mismatch', response: redactSecrets(registration) });
+      throw new ValidationError('The OP registered a confidential client (it issued a client_secret); only public clients are supported', { code: 'registration_mismatch', response: registration });
     }
     const client = await OIDCClient.fromMetadata(providerMetadata, {
       redirectUri: registration.redirect_uris?.[0] ?? request.redirect_uris[0],
@@ -372,7 +372,7 @@ export class OIDCClient extends Emitter {
       for (const [k, v] of query) url.searchParams.append(k, v);
     }
 
-    await c.transactionStore.set(state, {
+    await putTransaction(c.transactionStore, state, {
       state,
       nonce,
       codeVerifier,
@@ -424,7 +424,7 @@ export class OIDCClient extends Emitter {
     // STATE: look up and REMOVE the transaction (single use), then check it thoroughly.
     const returned = p.get('state');
     if (!returned) throw new ValidationError('state missing from authorization response', { code: 'state_missing' });
-    const transaction = await c.transactionStore.take(returned);
+    const transaction = await takeTransaction(c.transactionStore, returned);
     if (!transaction) {
       throw new ValidationError(this.#usedStates.has(returned)
         ? 'This authorization response was already used (state replayed)'
@@ -673,7 +673,7 @@ export class OIDCClient extends Emitter {
     const url = new URL(this.metadata.end_session_endpoint);
     const params = { id_token_hint: idTokenHint, post_logout_redirect_uri: redirect, client_id: this.#config.clientId, logout_hint: logoutHint, state: redirect ? state : undefined };
     for (const [k, v] of Object.entries(params)) if (v) url.searchParams.set(k, v);
-    if (redirect) await this.#config.transactionStore.set(`logout:${state}`, { state, context, createdAt: Date.now() });
+    if (redirect) await putTransaction(this.#config.transactionStore, `logout:${state}`, { state, context, createdAt: Date.now() });
     return { url: url.href, state };
   }
 
@@ -695,7 +695,7 @@ export class OIDCClient extends Emitter {
   async completeEndSession(response) {
     const returned = toParams(response).get('state');
     if (!returned) throw new ValidationError('state missing from logout response', { code: 'state_missing' });
-    const held = await this.#config.transactionStore.take(`logout:${returned}`);
+    const held = await takeTransaction(this.#config.transactionStore, `logout:${returned}`);
     if (!held || !(await timingSafeEqual(returned, held.state))) throw new ValidationError('Unknown or already-used logout state', { code: 'state_mismatch' });
     if (Date.now() - held.createdAt > this.#config.transactionTtlSec * 1000) throw new ValidationError('The logout took too long', { code: 'transaction_expired' });
     return { context: held.context };
@@ -927,4 +927,21 @@ function dpopMode(dpop, metadata) {
   if (!auto) return true;
   const offered = metadata?.dpop_signing_alg_values_supported;
   return Array.isArray(offered) && offered.length > 0;
+}
+
+/**
+ * Keeps a transaction: through `setAsync` (encrypted) where the store has it, else its `set`.
+ * @param {any} store @param {string} id @param {Record<string, any>} transaction
+ */
+async function putTransaction(store, id, transaction) {
+  if (typeof store.setAsync === 'function') await store.setAsync(id, transaction);
+  else await store.set(id, transaction);
+}
+
+/**
+ * Reads and removes a transaction: through `takeAsync` where the store has it, else its `take`.
+ * @param {any} store @param {string} id
+ */
+async function takeTransaction(store, id) {
+  return typeof store.takeAsync === 'function' ? store.takeAsync(id) : store.take(id);
 }

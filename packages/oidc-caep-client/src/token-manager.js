@@ -67,7 +67,7 @@ export class TokenManager extends Emitter {
    */
   async set(key, tokenSet, { schedule = true } = {}) {
     const ts = TokenSet.from(tokenSet);
-    await this.#store.set(key, ts.toStorable());
+    await this.#store.setAsync(key, ts.toStorable());
     if (schedule) this.#wanted.add(key);
     else this.unschedule(key);
     this.#schedule(key, ts);
@@ -286,7 +286,7 @@ export class TokenManager extends Emitter {
 
   async #drop(key, event, version) {
     this.unschedule(key);
-    if (version === undefined) await this.#store.delete(key);
+    if (version === undefined) await this.#store.deleteAsync(key);
     else await this.#store.deleteIf(key, version);
     this.emit(event, key);
   }

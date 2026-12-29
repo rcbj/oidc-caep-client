@@ -467,8 +467,8 @@ describe('state and the authorization response', () => {
     const store = memoryStore();
     const client = await newClient({ transactionStore: store, transactionTtlSec: 60 });
     const { url, state } = await client.createAuthorizationRequest();
-    const txn = await store.take(state);
-    await store.set(state, { ...txn, createdAt: Date.now() - 61_000 });
+    const txn = await store.takeAsync(state);
+    await store.setAsync(state, { ...txn, createdAt: Date.now() - 61_000 });
     await assert.rejects(client.callback(op.authorize(url)), (e) => e.code === 'transaction_expired');
   });
 
@@ -476,8 +476,8 @@ describe('state and the authorization response', () => {
     const store = memoryStore();
     const client = await newClient({ transactionStore: store });
     const { url, state } = await client.createAuthorizationRequest();
-    const txn = await store.take(state);
-    await store.set(state, { ...txn, issuer: 'https://other-op.test' });
+    const txn = await store.takeAsync(state);
+    await store.setAsync(state, { ...txn, issuer: 'https://other-op.test' });
     await assert.rejects(client.callback(op.authorize(url)), (e) => e.code === 'issuer_mismatch');
   });
 
@@ -514,12 +514,12 @@ describe('state and the authorization response', () => {
     const store = memoryStore();
     const client = await newClient({ transactionStore: store });
     let { url, state } = await client.createAuthorizationRequest();
-    let txn = await store.take(state);
-    await store.set(state, { ...txn, codeVerifier: 'x'.repeat(43) });
+    let txn = await store.takeAsync(state);
+    await store.setAsync(state, { ...txn, codeVerifier: 'x'.repeat(43) });
     await assert.rejects(client.callback(op.authorize(url)), (e) => e instanceof OAuthError && e.error === 'invalid_grant');
     ({ url, state } = await client.createAuthorizationRequest());
-    txn = await store.take(state);
-    await store.set(state, { ...txn, nonce: 'other' });
+    txn = await store.takeAsync(state);
+    await store.setAsync(state, { ...txn, nonce: 'other' });
     await assert.rejects(client.callback(op.authorize(url)), (e) => e.code === 'nonce_mismatch');
   });
 });
@@ -833,8 +833,8 @@ describe('AccountManager (one token cache for the browser, one active account pe
     const a = await add(first, 'alice');
     await add(first, 'bob');
     first.close();
-    const cached = await shared.get(a.account.key);
-    await shared.set(a.account.key, { ...cached, refresh_token: undefined, expires_at: 1 });
+    const cached = await shared.getAsync(a.account.key);
+    await shared.setAsync(a.account.key, { ...cached, refresh_token: undefined, expires_at: 1 });
     const reloaded = await tab(client, shared, { tabStore });
     assert.equal(reloaded.active.sub, 'bob');
     assert.equal((await reloaded.getTokenSet()).claims.sub, 'bob');
@@ -848,9 +848,9 @@ describe('AccountManager (one token cache for the browser, one active account pe
     let hold = false;
     const gate = new Promise((r) => { release = r; });
     class SlowStore extends MemoryTokenStore {
-      async set(key, value) {
+      async setAsync(key, value, opts) {
         if (hold && key.startsWith('acct-')) await gate;
-        return super.set(key, value);
+        return super.setAsync(key, value, opts);
       }
     }
     const accounts = await tab(await newClient(), new SlowStore());
@@ -1878,7 +1878,8 @@ describe('token cache with a provider: lifetimes, refresh races, signals, DPoP m
     await tm.getTokenSet('s', { forceRefresh: true });
     const refreshed = await store.getEntry('s');
     assert.equal(refreshed.createdAt, signedIn.createdAt);
-    assert.ok(refreshed.version > signedIn.version);
+    assert.equal(refreshed.version.split('.')[0], signedIn.version.split('.')[0], 'the same entry, the same generation');
+    assert.ok(Number(refreshed.version.split('.')[1]) > Number(signedIn.version.split('.')[1]));
     await tm.get('s');
     assert.equal((await store.getEntry('s')).version, refreshed.version, 'a read within the minute writes nothing');
     await store.compareAndSet('s', refreshed.version, refreshed.value, { createdAt: refreshed.createdAt, lastUsedAt: Date.now() - 61_000 });
@@ -1916,11 +1917,32 @@ describe('token cache with a provider: lifetimes, refresh races, signals, DPoP m
     h.arm();
     const refreshing = tm.refresh('s');
     await h.atRefresh;
-    await b.delete('s'); // another process signs out while the request is out
+    await b.deleteAsync('s'); // another process signs out while the request is out
     h.release();
     await assert.rejects(refreshing, (e) => e.code === 'no_tokens');
-    assert.equal(await a.get('s'), undefined, 'not resurrected');
+    assert.equal(await a.getAsync('s'), undefined, 'not resurrected');
     assert.equal(op.state.refreshTokens.size, 0, 'the refreshed refresh token was revoked');
+  });
+
+  it('a refresh started before a sign-out and a new sign-in in another process leaves the new sign-in alone', async () => {
+    const h = holdingRefresh();
+    const client = await newClient({ fetch: h.fetch });
+    const [a, b] = twoStores();
+    const tm = new TokenManager(client, { store: a, autoRefresh: false });
+    const other = new TokenManager(await newClient(), { store: b, autoRefresh: false });
+    managers.push(tm, other);
+    await tm.set('s', await signIn(client));
+    h.arm();
+    const refreshing = tm.refresh('s');
+    await h.atRefresh;
+    await b.deleteAsync('s'); // another tab signs out ...
+    const fresh = await other.set('s', await signIn(client)); // ... and in again, at once
+    h.release();
+    const got = await refreshing;
+    assert.equal(got.refresh_token, fresh.refresh_token, 'the refresh answers the new sign-in');
+    const kept = await b.getAsync('s');
+    assert.equal(kept.refresh_token, fresh.refresh_token, 'the new entry is untouched');
+    assert.equal(kept.access_token, fresh.access_token);
   });
 
   it('a touch racing a refresh does not lose the refreshed tokens', async () => {
@@ -1939,7 +1961,7 @@ describe('token cache with a provider: lifetimes, refresh races, signals, DPoP m
     h.release();
     const next = await p;
     assert.notEqual(next.refresh_token, first.refresh_token);
-    assert.equal((await store.get('s')).refresh_token, next.refresh_token);
+    assert.equal((await store.getAsync('s')).refresh_token, next.refresh_token);
   });
 
   it('invalid_grant after another process rotated the refresh token: its tokens are used, nothing is dropped', async () => {
@@ -1962,7 +1984,7 @@ describe('token cache with a provider: lifetimes, refresh races, signals, DPoP m
     h.release();
     const got = await p;
     assert.equal(got.refresh_token, rotated.refresh_token);
-    assert.equal((await a.get('s')).refresh_token, rotated.refresh_token, 'kept, not dropped');
+    assert.equal((await a.getAsync('s')).refresh_token, rotated.refresh_token, 'kept, not dropped');
   });
 
   it('invalid_grant with nobody else\'s rotation drops the entry (signed out)', async () => {
@@ -1973,7 +1995,7 @@ describe('token cache with a provider: lifetimes, refresh races, signals, DPoP m
     const ts = await tm.set('s', await signIn(client));
     await client.revoke(ts.refresh_token, 'refresh_token');
     await assert.rejects(tm.refresh('s'), (e) => e.error === 'invalid_grant');
-    assert.equal(await store.get('s'), undefined);
+    assert.equal(await store.getAsync('s'), undefined);
   });
 
   it('the default path needs no key provider, no IndexedDB and no receiver, and keeps DPoP off', async () => {
@@ -2053,24 +2075,48 @@ describe('token cache with a provider: lifetimes, refresh races, signals, DPoP m
 
       await r.deliver(CAEP.SESSION_REVOKED, Subject.complex({ user: Subject.issSub(op.issuer, 'alice'), session: Subject.opaque(alice.account.sid) }));
       assert.equal(await status(first, alice.account.key), 'ended');
-      assert.equal(await shared.get(alice.account.key), undefined, 'its tokens are gone from the shared store');
+      assert.equal(await shared.getAsync(alice.account.key), undefined, 'its tokens are gone from the shared store');
       assert.equal(await status(first, bob.account.key), 'signed-in');
 
       await r.deliver(CAEP.TOKEN_CLAIMS_CHANGE, Subject.issSub(op.issuer, 'bob'));
       assert.equal(await status(first, bob.account.key), 'tokens-missing');
-      assert.equal(await shared.get(bob.account.key), undefined);
-      assert.ok(await shared.get(carol.account.key), 'carol untouched');
+      assert.equal(await shared.getAsync(bob.account.key), undefined);
+      assert.ok(await shared.getAsync(carol.account.key), 'carol untouched');
 
-      for (const type of [RISC.SESSIONS_REVOKED, RISC.ACCOUNT_PURGED, RISC.CREDENTIAL_COMPROMISE, RISC.IDENTIFIER_CHANGED, CAEP.CREDENTIAL_CHANGE, RISC.ACCOUNT_DISABLED]) {
-        const m = await tab(client, new MemoryTokenStore());
+      const outcomes = {
+        [RISC.SESSIONS_REVOKED]: 'ended', [RISC.ACCOUNT_PURGED]: 'ended', [RISC.CREDENTIAL_COMPROMISE]: 'ended',
+        [RISC.ACCOUNT_DISABLED]: 'ended', [CAEP.SESSION_REVOKED]: 'ended',
+        // These do not end a session by themselves: only the cached tokens go.
+        [RISC.IDENTIFIER_CHANGED]: 'tokens-missing', [CAEP.CREDENTIAL_CHANGE]: 'tokens-missing', [CAEP.TOKEN_CLAIMS_CHANGE]: 'tokens-missing',
+      };
+      for (const [type, expected] of Object.entries(outcomes)) {
+        const store = new MemoryTokenStore();
+        const m = await tab(client, store);
         const who = await add(m, 'dave');
         const other = await add(m, 'erin');
         const rr = fakeReceiver();
         m.revokeOnSignals(rr);
         await rr.deliver(type, Subject.issSub(op.issuer, 'dave'));
-        assert.equal(m.get(who.account.key).status, 'ended', type);
+        assert.equal(m.get(who.account.key).status, expected, type);
+        assert.equal(await store.getAsync(who.account.key), undefined, `${type}: the tokens are gone`);
         assert.equal(m.get(other.account.key).status, 'signed-in', type);
       }
+    });
+
+    it('endOn makes a credential change, new claims or a changed identifier end the account', async () => {
+      const client = await newClient();
+      for (const type of [CAEP.CREDENTIAL_CHANGE, CAEP.TOKEN_CLAIMS_CHANGE, RISC.IDENTIFIER_CHANGED]) {
+        const m = await tab(client, new MemoryTokenStore());
+        const who = await add(m, 'dave');
+        const rr = fakeReceiver();
+        m.revokeOnSignals(rr, { endOn: [type] });
+        await rr.deliver(type, Subject.issSub(op.issuer, 'dave'));
+        assert.equal(m.get(who.account.key).status, 'ended', type);
+      }
+      const calls = [];
+      new SSFReceiver({ transmitterIssuer: op.issuer, onEventReceived: null, endOn: [CAEP.CREDENTIAL_CHANGE],
+        accounts: { revokeOnSignals: (r, opts) => calls.push(opts) } });
+      assert.deepEqual(calls, [{ endOn: [CAEP.CREDENTIAL_CHANGE] }]);
     });
 
     it('a revocation racing a refresh: the account ends and no tokens are left', async () => {
@@ -2088,7 +2134,7 @@ describe('token cache with a provider: lifetimes, refresh races, signals, DPoP m
       h.release();
       await Promise.all([refreshing, revoking]);
       assert.equal(accounts.get(alice.account.key).status, 'ended');
-      assert.equal(await shared.get(alice.account.key), undefined);
+      assert.equal(await shared.getAsync(alice.account.key), undefined);
     });
   });
 
@@ -2097,7 +2143,10 @@ describe('token cache with a provider: lifetimes, refresh races, signals, DPoP m
     const err = await OIDCClient.register(op.metadata, { redirect_uris: [REDIRECT] }, { fetch: op.fetch }).catch((e) => e);
     assert.match(err.message, /confidential/);
     assert.ok(!inspect(err, { depth: 9 }).includes('oops-secret'));
-    assert.equal(err.response.registration_access_token, '[redacted]', 'the registration access token too');
+    assert.ok(!JSON.stringify(err).includes('oops-secret'));
+    assert.ok(!err.message.includes('oops-secret'));
+    assert.equal(Object.getOwnPropertyDescriptor(err, 'response').enumerable, false);
+    assert.equal(err.response.client_secret, 'oops-secret', 'still there for code that reads it');
 
     op = await createStubProvider();
     clearDiscoveryCache();
@@ -2107,7 +2156,7 @@ describe('token cache with a provider: lifetimes, refresh races, signals, DPoP m
     const ts = await tm.set('session-key-1', await signIn(client));
     const missing = await tm.getTokenSet('nobody-session').catch((e) => e);
     assert.ok(!missing.message.includes('nobody-session'));
-    const shown = [inspect(ts, { depth: 9 }), JSON.stringify(ts), String(ts), inspect(client.dpopKey, { depth: 9 }),
+    const shown = [inspect(ts, { depth: 9 }), String(ts), inspect(client.dpopKey, { depth: 9 }),
       JSON.stringify(client.dpopKey), inspect(tm, { depth: 9 })].join('\n');
     for (const secret of [ts.access_token, ts.refresh_token, ts.id_token]) assert.ok(!shown.includes(secret));
   });

@@ -5,9 +5,9 @@ const REDACTED = '[redacted]';
 /**
  * Immutable-ish holder for a token endpoint response. Kept in a store via `toStorable()`/`TokenSet.from()`.
  *
- * `toJSON()`, `toString()` and `util.inspect()` never show a token: `JSON.stringify(tokenSet)` in a log
- * line or an error report prints `"[redacted]"` where each token was. Read the members themselves to use
- * them.
+ * `toString()` and `util.inspect()` (so `console.log` in Node.js, and template strings) never show a
+ * token: they print `"[redacted]"` where each token was. `toJSON()` is unchanged and holds the tokens,
+ * because it is how applications persist a token set; never log `JSON.stringify(tokenSet)`.
  */
 export class TokenSet {
   // The members a token response can have. Declared so TypeScript knows them; the constructor fills in
@@ -75,7 +75,8 @@ export class TokenSet {
   }
 
   /**
-   * Everything this token set holds, tokens included, for a store to keep. Never log it.
+   * Everything this token set holds, tokens included, for a store to keep (the same as `toJSON()`).
+   * Never log it.
    * @returns {Record<string, any>}
    */
   toStorable() {
@@ -83,11 +84,17 @@ export class TokenSet {
   }
 
   /**
-   * What JSON shows of this token set: every member, with each token replaced by "[redacted]" and
-   * the claims left out (they are personal data).
+   * Every member, tokens included, as before: applications keep token sets with `JSON.stringify` and
+   * read them back with `TokenSet.from()`. Never log the result; `String()` and `util.inspect()` are the
+   * redacted views.
    * @returns {Record<string, any>}
    */
   toJSON() {
+    return { ...this };
+  }
+
+  /** What a log shows of this token set: every member but the claims, each token as "[redacted]". */
+  #redacted() {
     const { claims: _claims, ...rest } = this;
     for (const m of SECRET_MEMBERS) if (rest[m] !== undefined) rest[m] = REDACTED;
     return rest;
@@ -100,7 +107,7 @@ export class TokenSet {
 
   /** What `util.inspect()` (and so `console.log` in Node.js) shows. */
   [Symbol.for('nodejs.util.inspect.custom')]() {
-    return `TokenSet ${JSON.stringify(this.toJSON())}`;
+    return `TokenSet ${JSON.stringify(this.#redacted())}`;
   }
 
   /**

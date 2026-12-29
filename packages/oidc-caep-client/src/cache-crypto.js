@@ -301,7 +301,7 @@ export async function slotKey(provider, id) {
  * @param {string} namespace
  * @param {string} slot
  * @param {Record<string, any>} record  JSON-serialisable; `version` is copied outside as well.
- * @returns {Promise<{ v: 1, kid: string, nonce: string, ct: string, version: number|undefined }>}
+ * @returns {Promise<{ v: 1, kid: string, nonce: string, ct: string, version: string|undefined }>}
  */
 export async function seal(provider, namespace, slot, record) {
   const { kid, key } = await provider.current();
@@ -314,8 +314,53 @@ export async function seal(provider, namespace, slot, record) {
 }
 
 /**
- * Decrypts an envelope written for this slot. Anything that is not one, does not authenticate, names a
- * key the provider no longer has, or whose inner version differs from the outer one, is undefined.
+ * Decrypts an envelope written for this slot, and says why when it cannot:
+ * - `{ record }`: decrypted and authenticated;
+ * - `{ miss: true }`: the provider has no key for its `kid` (yet: during a rolling rotation another
+ *   process may already have it), so the entry is kept;
+ * - `{ invalid: true }`: not an envelope, a tag that does not authenticate, or an inner version that is
+ *   not the outer one. Only this may be deleted.
+ * A provider that throws or rejects (an outage) is not an answer about the entry: its error is thrown.
+ * @param {CacheKeyProvider} provider
+ * @param {string} namespace
+ * @param {string} slot
+ * @param {unknown} envelope
+ * @returns {Promise<{ record?: Record<string, any>, miss?: true, invalid?: true }>}
+ */
+export async function openEnvelope(provider, namespace, slot, envelope) {
+  const e = /** @type {any} */ (envelope);
+  if (!e || typeof e !== 'object' || e.v !== 1 || typeof e.kid !== 'string' || typeof e.nonce !== 'string' || typeof e.ct !== 'string') {
+    return { invalid: true };
+  }
+  let nonce;
+  let ct;
+  try {
+    nonce = fromBase64url(e.nonce);
+    ct = fromBase64url(e.ct);
+  } catch {
+    return { invalid: true };
+  }
+  if (nonce.length !== 12 || ct.length < 16) return { invalid: true };
+  const key = await asAesKey(await provider.byId(e.kid)); // a provider error propagates
+  if (!key) return { miss: true };
+  let plain;
+  try {
+    plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: nonce, additionalData: aadOf(namespace, slot, e.kid), tagLength: 128 }, key, ct);
+  } catch {
+    return { invalid: true }; // the tag did not authenticate: tampered, moved, or another key under this kid
+  }
+  try {
+    const record = JSON.parse(new TextDecoder().decode(plain));
+    if (!record || typeof record !== 'object' || record.version !== e.version) return { invalid: true };
+    return { record };
+  } catch {
+    return { invalid: true };
+  }
+}
+
+/**
+ * Decrypts an envelope written for this slot: the record, or undefined for anything else (see
+ * `openEnvelope`). A provider error is undefined here too.
  * @param {CacheKeyProvider} provider
  * @param {string} namespace
  * @param {string} slot
@@ -324,19 +369,8 @@ export async function seal(provider, namespace, slot, record) {
  */
 export async function open(provider, namespace, slot, envelope) {
   try {
-    const e = /** @type {any} */ (envelope);
-    if (!e || e.v !== 1 || typeof e.kid !== 'string' || typeof e.nonce !== 'string' || typeof e.ct !== 'string') return undefined;
-    const key = await asAesKey(await provider.byId(e.kid));
-    if (!key) return undefined;
-    const nonce = fromBase64url(e.nonce);
-    if (nonce.length !== 12) return undefined;
-    const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: nonce, additionalData: aadOf(namespace, slot, e.kid), tagLength: 128 },
-      key, fromBase64url(e.ct));
-    const record = JSON.parse(new TextDecoder().decode(plain));
-    if (!record || typeof record !== 'object' || record.version !== e.version) return undefined;
-    return record;
+    return (await openEnvelope(provider, namespace, slot, envelope)).record;
   } catch {
-    // Not an envelope this provider wrote for this slot (tampered, legacy, or another key): no entry.
     return undefined;
   }
 }

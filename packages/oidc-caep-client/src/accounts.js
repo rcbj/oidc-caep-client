@@ -28,19 +28,21 @@ export function needsInteraction(err) {
 /**
  * What `revokeOnSignals()` does on each Shared Signals event by default: `end` ends every account the
  * event's subject names (a session-scoped subject names only the account signed in with that session) and
- * deletes its tokens; `tokens` deletes the tokens only, leaving the account `tokens-missing`, so that
- * `resume()` asks the OP for tokens with the new claims.
+ * deletes its tokens; `tokens` deletes the cached tokens only, leaving the account listed and signed in
+ * at the OP (`tokens-missing`), so that `resume()` asks the OP for new tokens. The events that do not
+ * end a session by themselves (a credential change, new claims, a changed identifier) only drop tokens;
+ * name them in `endOn` to end the account instead.
  * @type {Readonly<Record<string, 'end'|'tokens'>>}
  */
 export const SIGNAL_REVOCATIONS = Object.freeze({
   [CAEP.SESSION_REVOKED]: 'end',
-  [CAEP.CREDENTIAL_CHANGE]: 'end',
+  [CAEP.CREDENTIAL_CHANGE]: 'tokens',
   [CAEP.TOKEN_CLAIMS_CHANGE]: 'tokens',
   [RISC.SESSIONS_REVOKED]: 'end',
   [RISC.ACCOUNT_DISABLED]: 'end',
   [RISC.ACCOUNT_PURGED]: 'end',
   [RISC.CREDENTIAL_COMPROMISE]: 'end',
-  [RISC.IDENTIFIER_CHANGED]: 'end',
+  [RISC.IDENTIFIER_CHANGED]: 'tokens',
 });
 
 /**
@@ -189,7 +191,7 @@ export class AccountManager extends Emitter {
         if (a.status === 'signed-out' && (a.changedAt ?? 0) < forgetBefore) this.#accounts.delete(a.key);
       }
     });
-    const remembered = await this.#tabStore.get(this.#tabKey());
+    const remembered = await this.#tabStore.getAsync(this.#tabKey());
     if (remembered && this.#accounts.has(remembered)) {
       try {
         await this.#activate(remembered);
@@ -428,7 +430,7 @@ export class AccountManager extends Emitter {
       }
     }
     this.#active = key;
-    await this.#tabStore.set(this.#tabKey(), key);
+    await this.#tabStore.setAsync(this.#tabKey(), key);
     if (this.#accounts.get(key)?.status === 'signed-in') {
       await this.#mutate(() => { const a = this.#accounts.get(key); if (a) a.lastUsedAt = Date.now(); });
       await this.#tokens.schedule(key);
@@ -442,7 +444,7 @@ export class AccountManager extends Emitter {
     if (!key) return;
     this.#tokens.unschedule(key);
     this.#active = undefined;
-    await this.#tabStore.delete(this.#tabKey());
+    await this.#tabStore.deleteAsync(this.#tabKey());
     const a = this.get(key);
     if (a) await Promise.resolve(this.#opts.onDeactivate?.(a)).catch(() => {});
   }
@@ -531,7 +533,7 @@ export class AccountManager extends Emitter {
     await this.#tokens.delete(key).catch(() => {});
     if (this.#active === key) {
       this.#active = undefined;
-      await this.#tabStore.delete(this.#tabKey());
+      await this.#tabStore.deleteAsync(this.#tabKey());
       this.emit('activated', undefined, removed);
     }
     this.emit('forgotten', removed);
@@ -547,13 +549,16 @@ export class AccountManager extends Emitter {
    * `SIGNAL_REVOCATIONS`), every account the event's subject names is ended (`end`) or has its tokens
    * deleted (`tokens`), through the shared store, so every tab sees it. Runs beside the receiver's other
    * handlers. Nothing happens for an event the transmitter was not asked for: request the RISC types in
-   * the receiver's `eventsRequested` to get them. `new SSFReceiver({ accounts })` calls this.
+   * the receiver's `eventsRequested` to get them. `new SSFReceiver({ accounts, endOn })` calls this.
    * @param {{ onEvent: (type: string, handler: (evt: any) => unknown) => unknown }} receiver
-   * @param {{ events?: Record<string, 'end'|'tokens'> }} [opts]
+   * @param {{ events?: Record<string, 'end'|'tokens'>, endOn?: string[] }} [opts]  `endOn`: event type
+   *        URIs that end the account instead of only dropping its tokens (e.g. `CAEP.CREDENTIAL_CHANGE`).
    * @returns {typeof receiver}
    */
-  revokeOnSignals(receiver, { events = SIGNAL_REVOCATIONS } = {}) {
-    for (const [type, action] of Object.entries(events)) {
+  revokeOnSignals(receiver, { events = SIGNAL_REVOCATIONS, endOn = [] } = {}) {
+    const actions = { ...events };
+    for (const type of endOn) actions[type] = 'end';
+    for (const [type, action] of Object.entries(actions)) {
       if (action !== 'end' && action !== 'tokens') throw new TypeError(`Unknown action "${action}" for ${type}`);
       receiver.onEvent(type, (evt) => this.#onSignal(evt, action));
     }
@@ -677,7 +682,7 @@ export class AccountManager extends Emitter {
     if (key && this.#accounts.get(key)?.status !== 'signed-in') this.#tokens.unschedule(key);
     if (key && !this.#accounts.has(key)) {
       this.#active = undefined;
-      await this.#tabStore.delete(this.#tabKey());
+      await this.#tabStore.deleteAsync(this.#tabKey());
       this.emit('activated', undefined, undefined);
     }
     this.emit('change');
@@ -694,7 +699,7 @@ export class AccountManager extends Emitter {
   }
 
   async #read() {
-    const saved = await this.#store.get(this.#storeKey);
+    const saved = await this.#store.getAsync(this.#storeKey);
     this.#accounts = new Map((saved?.accounts ?? []).map((a) => [a.key, a]));
   }
 
@@ -704,7 +709,7 @@ export class AccountManager extends Emitter {
     const run = withLock(`oidc-caep-client:${this.#storeKey}`, async () => {
       await this.#read();
       await fn();
-      await this.#store.set(this.#storeKey, { accounts: [...this.#accounts.values()] });
+      await this.#store.setAsync(this.#storeKey, { accounts: [...this.#accounts.values()] });
     });
     this.#mutating = run;
     try {
