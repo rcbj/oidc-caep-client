@@ -4,9 +4,10 @@
 //
 //   jose's compactDecrypt (`src/providers/standard.js`, WebCrypto): RSA-OAEP, RSA-OAEP-256 (RFC 7518
 //     section 4.3), RSA keys of 2048 bits or more; ECDH-ES, ECDH-ES+A128KW/A192KW/A256KW (RFC 7518
-//     section 4.6) with a P-256, P-384, P-521 or X25519 key; and their content.
+//     section 4.6) with a P-256, P-384, P-521 or X25519 key (X25519 where WebCrypto has it); and their
+//     content.
 //   this library's own code (`src/providers/iya/jwe.js`), for what jose does not do yet:
-//     ECDH-ES* with an X448 key;
+//     ECDH-ES* with an X448 key, and with an X25519 key where WebCrypto has no X25519;
 //     ML-KEM-512/768/1024 direct and ML-KEM-512+A128KW, -768+A192KW, -1024+A256KW
 //       (draft-ietf-jose-pqc-kem-05 as iya-sts reads it: header `ek`, KMAC256 key derivation);
 //     HPKE-0, 1, 2, 3, 5, 7, 8, 10, 12, 14, 15, 16 Integrated and their -KE forms
@@ -25,7 +26,7 @@
 // ciphertext) is the one error JWE_DECRYPT_FAILED (code `jwe_decryption_failed`), so the answer
 // reveals nothing about where, or in which provider, it failed.
 
-import { algorithmsFor, providerFor } from './algorithm-table.js';
+import { algorithmRow, algorithmsFor, providerFor } from './algorithm-table.js';
 import { ValidationError } from './errors.js';
 import { b64u, canonicalJwk, failed, JWE_DECRYPT_FAILED, PRIVATE_MEMBERS, refuse } from './jwe-common.js';
 import * as iya from './providers/iya/jwe.js';
@@ -208,7 +209,9 @@ async function openWith(alg, header, jwk, content, encryptedKey, iv, ciphertext,
     if (header.apu !== undefined) b64u(header.apu);
     if (header.apv !== undefined) b64u(header.apv);
   }
-  if (providerFor('jwe-alg', alg, jwk.crv) === 'standard') {
+  // X25519's row is jose's where WebCrypto has X25519 and this library's own where it does not.
+  const webCrypto = algorithmRow('jwe-alg', alg, jwk.crv)?.otherwise ? await standard.webCryptoHas(jwk.crv) : false;
+  if (providerFor('jwe-alg', alg, jwk.crv, { webCrypto }) === 'standard') {
     // The enc is pinned to the header's, which the wrapper has already allowed.
     return standard.decrypt(token, jwk, alg, String(header.enc));
   }

@@ -15,7 +15,7 @@ import { decryptCompactJwe, JWE_DECRYPT_FAILED, publicEncryptionJwk, SUPPORTED_J
 import { verifyJwt } from '../src/jws.js';
 import { IYA_JWS_ALGS, verifySignature } from '../src/providers/iya/jws.js';
 import { BYTE_KEY_ALGS, WEBCRYPTO_ALGS } from '../src/providers/iya/signer.js';
-import { webCryptoHas } from '../src/providers/standard.js';
+import { setWebCryptoAnswerForTests, webCryptoHas } from '../src/providers/standard.js';
 import { encryptX448 } from './support/jwe-encrypt.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -30,6 +30,7 @@ const jwe = (name) => JSON.parse(readFileSync(join(jweDir, `${name}.json`), 'utf
  * fails until both are done, so the switch cannot happen by accident or be half done.
  */
 const SECP256K1 = 'none announced: jose 6 does only what WebCrypto offers, and WebCrypto has no secp256k1';
+const X25519 = 'jose 6.3 already decrypts X25519 ECDH-ES through WebCrypto; this fallback goes when every supported browser has WebCrypto X25519 (Chromium 133+, and the Firefox and Safari releases that have it)';
 const ED448 = 'none announced: jose 6 dropped Ed448 and X448 because browsers\' WebCrypto lacks them; moves when they ship there';
 const ML_DSA = 'jose 6.3 already verifies ML-DSA (AKP keys) through WebCrypto; this fallback goes when every supported browser has WebCrypto ML-DSA';
 const ML_DSA_SIGN = 'jose 6.3 signs ML-DSA with a WebCrypto key; moves when every supported browser has WebCrypto ML-DSA (the DPoP key then becomes non-extractable)';
@@ -56,10 +57,10 @@ const IYA_CHECKLIST = [
   ['jws-sign', 'SLH-DSA-SHA2-128s', '', SLH_DSA],
   ['jws-sign', 'SLH-DSA-SHAKE-128s', '', SLH_DSA],
   ...COMPOSITES.map((alg) => ['jws-sign', alg, '', COMPOSITE]),
-  ['jwe-alg', 'ECDH-ES', 'X448', ED448],
-  ['jwe-alg', 'ECDH-ES+A128KW', 'X448', ED448],
-  ['jwe-alg', 'ECDH-ES+A192KW', 'X448', ED448],
-  ['jwe-alg', 'ECDH-ES+A256KW', 'X448', ED448],
+  ...['ECDH-ES', 'ECDH-ES+A128KW', 'ECDH-ES+A192KW', 'ECDH-ES+A256KW'].flatMap((alg) => [
+    ['jwe-alg', alg, 'X25519', X25519],
+    ['jwe-alg', alg, 'X448', ED448],
+  ]),
   ...['ML-KEM-512', 'ML-KEM-768', 'ML-KEM-1024', 'ML-KEM-512+A128KW', 'ML-KEM-768+A192KW', 'ML-KEM-1024+A256KW'].map((alg) => ['jwe-alg', alg, '', ML_KEM]),
   ...[...HPKES, ...HPKES.map((a) => `${a}-KE`)].map((alg) => ['jwe-alg', alg, '', HPKE]),
 ];
@@ -89,7 +90,9 @@ describe('the algorithm table', () => {
   it('chooses by curve where the curve decides, and ML-DSA by what WebCrypto has', async () => {
     assert.equal(providerFor('jws-verify', 'EdDSA', 'Ed25519'), 'standard');
     assert.equal(providerFor('jws-verify', 'EdDSA', 'Ed448'), 'iya');
-    for (const crv of ['P-256', 'P-384', 'P-521', 'X25519']) assert.equal(providerFor('jwe-alg', 'ECDH-ES+A256KW', crv), 'standard');
+    for (const crv of ['P-256', 'P-384', 'P-521']) assert.equal(providerFor('jwe-alg', 'ECDH-ES+A256KW', crv), 'standard');
+    assert.equal(providerFor('jwe-alg', 'ECDH-ES+A256KW', 'X25519', { webCrypto: true }), 'standard');
+    assert.equal(providerFor('jwe-alg', 'ECDH-ES+A256KW', 'X25519', { webCrypto: false }), 'iya');
     assert.equal(providerFor('jwe-alg', 'ECDH-ES', 'X448'), 'iya');
     assert.equal(providerFor('jwe-alg', 'RSA-OAEP-256'), 'standard');
     assert.equal(providerFor('jwe-alg', 'HPKE-0', 'P-256'), 'iya');
@@ -143,6 +146,32 @@ describe('ECDH-ES on the curves iya-sts sends none of', () => {
       await assert.rejects(decryptCompactJwe(token, [make()]), (e) => e.code === 'jwe_decryption_failed' && e.message === JWE_DECRYPT_FAILED);
     });
   }
+
+  it('X25519 where WebCrypto has no X25519 (iya fallback): decrypts ECDH-ES and ECDH-ES+A128KW, refuses the wrong key', async () => {
+    assert.equal(await webCryptoHas('X25519'), true, 'this runtime has WebCrypto X25519, so the jose route is the default here');
+    setWebCryptoAnswerForTests('X25519', false);
+    try {
+      for (const alg of ['ECDH-ES', 'ECDH-ES+A128KW']) {
+        const make = () => ({ ...generateKeyPairSync('x25519').privateKey.export({ format: 'jwk' }), use: 'enc' });
+        const priv = make();
+        const token = await new CompactEncrypt(new TextEncoder().encode(`fallback ${alg}`))
+          .setProtectedHeader({ alg, enc: 'A256GCM' }).encrypt(await importJWK(publicEncryptionJwk(priv), alg));
+        assert.equal(new TextDecoder().decode((await decryptCompactJwe(token, [priv])).plaintext), `fallback ${alg}`);
+        await assert.rejects(decryptCompactJwe(token, [make()]), (e) => e.code === 'jwe_decryption_failed' && e.message === JWE_DECRYPT_FAILED);
+        // Strict base64url and the epk checks hold on this route too.
+        const [h, ...rest] = token.split('.');
+        const header = JSON.parse(Buffer.from(h, 'base64url').toString());
+        for (const epk of [{ ...header.epk, d: priv.d }, { ...header.epk, crv: 'X448' }]) {
+          const forged = [Buffer.from(JSON.stringify({ ...header, epk })).toString('base64url'), ...rest].join('.');
+          await assert.rejects(decryptCompactJwe(forged, [priv]), (e) => e.message === JWE_DECRYPT_FAILED);
+        }
+        const respelled = { ...priv, d: priv.d.slice(0, -1) + 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_'['ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_'.indexOf(priv.d.at(-1)) ^ 1] };
+        await assert.rejects(decryptCompactJwe(token, [respelled]), (e) => e.message === JWE_DECRYPT_FAILED);
+      }
+    } finally {
+      setWebCryptoAnswerForTests('X25519', undefined);
+    }
+  });
 
   it('refuses an ephemeral key carrying a private member, or on another curve, with the one error', async () => {
     const priv = { ...generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey.export({ format: 'jwk' }), use: 'enc' };

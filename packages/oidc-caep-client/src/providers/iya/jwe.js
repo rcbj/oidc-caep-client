@@ -2,7 +2,8 @@
 // that jose does not do yet. It is the code `src/jwe.js` held until the move to one algorithm table,
 // moved as it was and trimmed to those rows:
 //
-//   ECDH-ES, ECDH-ES+A128KW/A192KW/A256KW with an X448 key (RFC 7518 section 4.6; jose 6 has no X448);
+//   ECDH-ES, ECDH-ES+A128KW/A192KW/A256KW with an X448 key (RFC 7518 section 4.6; jose 6 has no X448),
+//     and with an X25519 key where the runtime's WebCrypto has no X25519;
 //   ML-KEM-512/768/1024 direct and ML-KEM-512+A128KW, -768+A192KW, -1024+A256KW
 //     (draft-ietf-jose-pqc-kem-05 as iya-sts reads it: header `ek`, KMAC256 key derivation);
 //   HPKE-0, 1, 2, 3, 5, 7, 8, 10, 12, 14, 15, 16 Integrated and their -KE forms
@@ -11,7 +12,7 @@
 //
 // It opens the content of those JWEs too (WebCrypto AES-GCM, AES-CBC with HMAC, AES key unwrap), because
 // jose has no call that opens content under a key it did not derive. RSA-OAEP and ECDH-ES on P-256,
-// P-384, P-521 and X25519 are jose's (`src/providers/standard.js`). @noble/curves, @noble/hashes and
+// P-384, P-521 and (where WebCrypto has it) X25519 are jose's (`src/providers/standard.js`). @noble/curves, @noble/hashes and
 // @noble/post-quantum are imported only when a token needs them. Header parsing, the refusals, the
 // allow-lists, key selection and the one uniform error are the wrapper's (`src/jwe.js`).
 
@@ -319,10 +320,14 @@ async function concatKdf(z, algorithmId, apu, apv, length) {
   return concat(...out).subarray(0, length);
 }
 
-/** X448 on both sides: the wrapper has checked the epk's shape, so only the key agreement is here. */
-async function x448Shared(jwk, epk) {
-  if (jwk.kty !== 'OKP' || jwk.crv !== 'X448' || epk.kty !== 'OKP' || epk.crv !== 'X448') throw failed();
-  return xdh('X448', b64u(jwk.d), b64u(epk.x));
+/**
+ * X448, and X25519 where WebCrypto has no X25519, on both sides: the wrapper has checked the epk's shape,
+ * so only the key agreement is here.
+ */
+async function xdhShared(jwk, epk) {
+  if (jwk.kty !== 'OKP' || (jwk.crv !== 'X25519' && jwk.crv !== 'X448')) throw failed();
+  if (epk.kty !== 'OKP' || epk.crv !== jwk.crv) throw failed();
+  return xdh(jwk.crv, b64u(jwk.d), b64u(epk.x));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -360,7 +365,7 @@ export async function decrypt(alg, header, jwk, content, encryptedKey, iv, ciphe
   }
   let cek;
   if (alg === 'ECDH-ES' || ECDH_KW[alg]) {
-    const z = await x448Shared(jwk, header.epk);
+    const z = await xdhShared(jwk, header.epk);
     const apu = header.apu === undefined ? empty : b64u(header.apu);
     const apv = header.apv === undefined ? empty : b64u(header.apv);
     if (alg === 'ECDH-ES') {

@@ -16,8 +16,10 @@
  * RSA keys of 2048 bits or more, key selection, the one uniform JWE error and the `at_hash` table.
  *
  * Columns: `use` (`jws-verify`, `jws-sign` for DPoP proofs, `jwe-alg`, `jwe-enc`), `alg`, `key` (the curve,
- * when the provider depends on it), `provider`, and for ML-DSA verification `otherwise`: the provider used
- * where the runtime's WebCrypto has no ML-DSA (today most browsers; Chromium 155 and Node.js 24.7 have it).
+ * when the provider depends on it), `provider`, and `otherwise` for ML-DSA verification and X25519 ECDH-ES:
+ * the provider used where the runtime's WebCrypto lacks the algorithm (ML-DSA: today most browsers, while
+ * Chromium 155 and Node.js 24.7 have it; X25519: browsers before Chromium 133 and the Firefox and Safari
+ * releases without it). Each is asked of WebCrypto once per page (`webCryptoHas`).
  */
 
 /** @typedef {'standard'|'iya'} Provider */
@@ -27,7 +29,7 @@
  * @property {string} alg
  * @property {string} [key] the key's curve, when it decides the provider
  * @property {Provider} provider
- * @property {Provider} [otherwise] where WebCrypto lacks the algorithm (ML-DSA verification)
+ * @property {Provider} [otherwise] where WebCrypto lacks the algorithm (ML-DSA verification, X25519 ECDH-ES)
  * @property {string} [expected] for an `iya` row (or an `otherwise`): what has to ship before it moves
  */
 
@@ -36,6 +38,7 @@ const I = 'iya';
 
 const WAIT = {
   secp256k1: 'none announced: jose 6 does only what WebCrypto offers, and WebCrypto has no secp256k1',
+  x25519: 'jose 6.3 already decrypts X25519 ECDH-ES through WebCrypto; this fallback goes when every supported browser has WebCrypto X25519 (Chromium 133+, and the Firefox and Safari releases that have it)',
   ed448: 'none announced: jose 6 dropped Ed448 and X448 because browsers\' WebCrypto lacks them; moves when they ship there',
   mlDsa: 'jose 6.3 already verifies ML-DSA (AKP keys) through WebCrypto; this fallback goes when every supported browser has WebCrypto ML-DSA',
   mlDsaSign: 'jose 6.3 signs ML-DSA with a WebCrypto key; moves when every supported browser has WebCrypto ML-DSA (the DPoP key then becomes non-extractable)',
@@ -78,7 +81,8 @@ export const ALGORITHM_TABLE = Object.freeze(/** @type {AlgorithmRow[]} */ ([
   { use: 'jwe-alg', alg: 'RSA-OAEP', provider: S },
   { use: 'jwe-alg', alg: 'RSA-OAEP-256', provider: S },
   ...ECDH.flatMap((alg) => [
-    ...['P-256', 'P-384', 'P-521', 'X25519'].map((key) => ({ use: 'jwe-alg', alg, key, provider: S })),
+    ...['P-256', 'P-384', 'P-521'].map((key) => ({ use: 'jwe-alg', alg, key, provider: S })),
+    { use: 'jwe-alg', alg, key: 'X25519', provider: S, otherwise: I, expected: WAIT.x25519 },
     { use: 'jwe-alg', alg, key: 'X448', provider: I, expected: WAIT.ed448 },
   ]),
   ...ML_KEM.map((alg) => ({ use: 'jwe-alg', alg, provider: I, expected: WAIT.mlKem })),
