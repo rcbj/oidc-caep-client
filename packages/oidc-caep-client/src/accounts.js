@@ -580,6 +580,12 @@ export class AccountManager extends Emitter {
     try {
       await this.#load();
       for (const a of this.list().filter((x) => subjectMatches(signalSubject(evt), this.identity(x.key)))) {
+        // Applied late, from the receiver's retry list: a sign-in after the SET was issued is not what it
+        // is about, so tokens created after its iat are left alone.
+        if (evt?.deferred && Number.isFinite(evt.iat)) {
+          const entry = await this.#store.getEntry(a.key, { strict: true });
+          if (entry && entry.createdAt > evt.iat * 1000) continue;
+        }
         if (action === 'end') await this.#end(a.key, `The identity provider reported ${evt.name ?? 'a security event'}.`, { strict: true });
         else await this.#tokensGone(a.key, { remove: true, strict: true });
       }

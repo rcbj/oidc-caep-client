@@ -1244,6 +1244,7 @@ describe('SSF / CAEP receiver (poll)', () => {
     const notYet = () => Object.assign(new Error('key not held yet'), { retryable: true, code: 'cache_key_unavailable' });
 
     it('stays unacknowledged and unreported within the window, then is refused and applied again here', async () => {
+      const seen = [];
       let t = 1_000_000;
       let ready = false;
       const applied = [];
@@ -1252,6 +1253,8 @@ describe('SSF / CAEP receiver (poll)', () => {
       r.onSessionRevoked((e) => {
         if (!ready) throw notYet();
         applied.push(e.type);
+        assert.equal(e.deferred, true, 'marked as applied late');
+        assert.equal(typeof e.iat, 'number', 'with the SET\'s iat');
       }).onError((err) => errors.push(err.code));
       await r.start();
       await settle();
@@ -1271,8 +1274,10 @@ describe('SSF / CAEP receiver (poll)', () => {
       assert.equal(s.queue.size, 0);
       assert.deepEqual(errors, ['event_deferred'], '(5) logged once, with a fixed code');
       ready = true;
+      r.onSessionRevoked((e) => { if (ready) seen.push(e); });
       await r.poll();
       assert.deepEqual(applied, [CAEP.SESSION_REVOKED], '(3) applied again once it can be');
+      assert.equal(seen.length, 0, 'only the handler that failed runs again');
       assert.equal(r.deferredCount, 0, '(3) and the list is empty');
       await r.stop();
     });
@@ -1303,16 +1308,87 @@ describe('SSF / CAEP receiver (poll)', () => {
       assert.equal(lines.filter((l) => l.includes('key not held yet')).length, 0, 'the retryable failures are not logged one by one');
     });
 
-    it('the retry list is bounded, the oldest dropped', async () => {
+    it('the retry list is bounded, the oldest dropped, and that is logged; the defaults are 15 minutes and 10000', async () => {
       let t = 0;
+      const errors = [];
       const r = await receiver({ pollIntervalMs: 60_000, now: () => t, retryWindowMs: 0, retryListSize: 2 });
-      r.onSessionRevoked(() => { throw notYet(); }).onError(() => {});
+      r.onSessionRevoked(() => { throw notYet(); }).onError((err) => errors.push(err.code));
       await r.start();
       await settle();
       const s = stream(r);
       for (const j of ['a', 'b', 'c']) s.queue.set(j, await op.makeSet(s, CAEP.SESSION_REVOKED, {}, alice()));
       await r.poll();
       assert.equal(r.deferredCount, 2);
+      assert.deepEqual(errors.filter((c) => c === 'event_retry_dropped'), ['event_retry_dropped']);
+      await r.stop();
+
+      // The defaults: 10000 listed, and not before 15 minutes.
+      let u = 0;
+      const d = await receiver({ pollIntervalMs: 60_000, now: () => u });
+      d.onSessionRevoked(() => { throw notYet(); }).onError(() => {});
+      await d.start();
+      await settle();
+      const ds = stream(d);
+      ds.queue.set('x', await op.makeSet(ds, CAEP.SESSION_REVOKED, {}, alice()));
+      await d.poll();
+      u = 15 * 60_000 - 1;
+      await d.poll();
+      assert.equal(d.deferredCount, 0);
+      u = 15 * 60_000;
+      await d.poll();
+      assert.equal(d.deferredCount, 1);
+      await d.stop();
+    });
+
+    it('an event that stays on the list past retryListMaxAgeMs is dropped, and that is logged', async () => {
+      let t = 0;
+      const errors = [];
+      const r = await receiver({ pollIntervalMs: 60_000, now: () => t, retryWindowMs: 0, retryListMaxAgeMs: 1000 });
+      r.onSessionRevoked(() => { throw notYet(); }).onError((err) => errors.push(err.code));
+      await r.start();
+      await settle();
+      const s = stream(r);
+      s.queue.set('a', await op.makeSet(s, CAEP.SESSION_REVOKED, {}, alice()));
+      await r.poll();
+      assert.equal(r.deferredCount, 1);
+      t = 999;
+      await r.poll();
+      assert.equal(r.deferredCount, 1);
+      t = 1000;
+      await r.poll();
+      assert.equal(r.deferredCount, 0);
+      assert.ok(errors.includes('event_retry_expired'));
+      await r.stop();
+    });
+
+    it('receiveSet(): rejects with a retryable error within the window, a redelivery is no replay, then it is deferred and applied again', async () => {
+      let t = 0;
+      let ready = false;
+      const applied = [];
+      const errors = [];
+      const r = await receiver({ pollIntervalMs: 60_000, now: () => t });
+      r.onSessionRevoked((e) => {
+        if (!ready) throw notYet();
+        applied.push(e.jti);
+      }).onError((err) => errors.push(err.code));
+      await r.start();
+      await settle();
+      const s = stream(r);
+      const token = await op.makeSet(s, CAEP.SESSION_REVOKED, {}, alice());
+      for (let i = 0; i < 6; i++) {
+        await assert.rejects(r.receiveSet(token), (e) => e.retryable === true && e.code === 'event_not_applied');
+        t += 60_000;
+      }
+      t = 15 * 60_000;
+      const events = await r.receiveSet(token);
+      assert.equal(events.length, 1, 'after the window: accepted, for the caller to acknowledge');
+      assert.equal(r.deferredCount, 1);
+      assert.deepEqual(errors, ['event_deferred']);
+      ready = true;
+      const other = await op.makeSet(s, CAEP.TOKEN_CLAIMS_CHANGE, {}, alice());
+      await r.receiveSet(other);
+      assert.equal(r.deferredCount, 0, 'applied again at the start of the next receive');
+      assert.equal(applied.length, 1);
       await r.stop();
     });
   });
@@ -2135,8 +2211,8 @@ describe('token cache with a provider: lifetimes, refresh races, signals, DPoP m
       const handlers = new Map();
       return {
         onEvent(type, fn) { (handlers.get(type) ?? handlers.set(type, []).get(type)).push(fn); return this; },
-        async deliver(type, subject) {
-          for (const fn of handlers.get(type) ?? []) await fn({ type, name: type.slice(type.lastIndexOf('/') + 1), subject });
+        async deliver(type, subject, extra = {}) {
+          for (const fn of handlers.get(type) ?? []) await fn({ type, name: type.slice(type.lastIndexOf('/') + 1), subject, ...extra });
         },
         types: () => [...handlers.keys()].sort(),
       };
@@ -2254,6 +2330,29 @@ describe('token cache with a provider: lifetimes, refresh races, signals, DPoP m
       assert.equal(await storeA.getAsync(dave.account.key), undefined);
       await ar.deliver(RISC.ACCOUNT_DISABLED, Subject.issSub(op.issuer, 'dave'));
       assert.equal(a.get(dave.account.key).status, 'ended');
+    });
+
+    it('an event applied late from the retry list ends only what was signed in at or before its iat', async () => {
+      const client = await newClient();
+      const before = await tab(client, new MemoryTokenStore());
+      const old = await add(before, 'dave');
+      await new Promise((r) => setTimeout(r, 5));
+      const iat = Date.now() / 1000;
+      await new Promise((r) => setTimeout(r, 5));
+      const after = await tab(client, new MemoryTokenStore());
+      const fresh = await add(after, 'dave'); // a new sign-in after the event was issued
+      for (const m of [before, after]) {
+        const rr = fakeReceiver();
+        m.revokeOnSignals(rr);
+        await rr.deliver(RISC.ACCOUNT_DISABLED, Subject.issSub(op.issuer, 'dave'), { iat, deferred: true });
+      }
+      assert.equal(before.get(old.account.key).status, 'ended', 'the old sign-in is ended');
+      assert.equal(after.get(fresh.account.key).status, 'signed-in', 'the new sign-in survives');
+      // On time (not deferred), the event acts as before.
+      const rr = fakeReceiver();
+      after.revokeOnSignals(rr);
+      await rr.deliver(RISC.ACCOUNT_DISABLED, Subject.issSub(op.issuer, 'dave'), { iat });
+      assert.equal(after.get(fresh.account.key).status, 'ended');
     });
 
     it('a key provider that fails while an event is applied leaves the account and the event for redelivery', async () => {

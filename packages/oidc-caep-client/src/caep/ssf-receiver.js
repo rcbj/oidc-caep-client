@@ -42,6 +42,8 @@ const NAMED_HANDLERS = {
  * @property {string|undefined} txn
  * @property {Record<string, any>} set  All validated SET claims.
  * @property {string} raw               The SET as received (compact JWS).
+ * @property {true} [deferred]          Set when the event is applied again from the retry list (see
+ *           `retryWindowMs`): what was created after `iat` is not what the event is about.
  */
 
 /**
@@ -128,10 +130,13 @@ const SSF_URL_MEMBERS = ['jwks_uri', 'configuration_endpoint', 'status_endpoint'
  *           see `retryWindowMs`.
  * @property {number} [retryWindowMs] How long, from its first retryable failure, a SET whose handler
  *           could not change the token cache yet is left unacknowledged for the transmitter to send again.
- *           After that it is refused in `setErrs`, and the handlers that failed are run again, from a list
- *           held in memory, on every later poll and `receiveSet()` until they succeed. Default 900000
- *           (15 minutes).
- * @property {number} [retryListSize] How many such events the list holds; the oldest is dropped. Default 1000.
+ *           After that it is refused in `setErrs` (from `receiveSet()`: accepted, for the caller to
+ *           acknowledge), and the handlers that failed are run again, from a list held in memory, on every
+ *           later poll and `receiveSet()` until they succeed. Default 900000 (15 minutes).
+ * @property {number} [retryListSize] How many such events the list holds; the oldest is dropped, and that is
+ *           logged. Default 10000.
+ * @property {number} [retryListMaxAgeMs] How long an event stays on the list; an older one is dropped, and
+ *           that is logged. Default 86400000 (24 hours).
  * @property {() => number} [now] The clock, in milliseconds, for the retry window. Default `Date.now`.
  *           Default 5. A SET that can't be checked for a reason that may pass (a network error, a signing
  *           key not yet in the JWKS) is never reported as an error: it is left for redelivery until it can.
@@ -225,7 +230,8 @@ export class SSFReceiver {
       maxSetAgeSec: 0,
       maxDeliveryAttempts: 5,
       retryWindowMs: 15 * 60_000,
-      retryListSize: 1000,
+      retryListSize: 10_000,
+      retryListMaxAgeMs: 24 * 60 * 60_000,
       now: () => Date.now(),
       allowInsecureRequests: false,
       requireTyp: true,
@@ -600,8 +606,56 @@ export class SSFReceiver {
   async receiveSet(token) {
     await this.#retryDeferred();
     const events = await this.validateSet(token);
-    await this.#dispatchAll(events);
+    const retry = [];
+    const handled = await this.#dispatchAll(events, retry);
+    if (handled === 'retry' && this.#deferOrWait(events[0]?.jti, events, retry) === 'wait') {
+      // Within retryWindowMs: not accepted, so the caller does not acknowledge it, and a redelivery is not
+      // taken for a replay.
+      for (const evt of events) this.#seenJtis.delete(evt.jti);
+      const err = new SSFError('The security event could not be applied to the token cache yet; deliver it again',
+        { code: 'event_not_applied' });
+      /** @type {any} */ (err).retryable = true;
+      throw err;
+    }
+    if (handled !== 'retry' && events.length) this.#retryingSince.delete(events[0].jti);
     return events;
+  }
+
+  /**
+   * A SET some of whose handlers threw a `retryable` error. Within `retryWindowMs` of its first such failure
+   * the answer is `wait`. After it, the failed handlers go on the retry list, the SET is logged once, and the
+   * answer is `deferred`.
+   * @returns {'wait'|'deferred'}
+   */
+  #deferOrWait(jti, events, retry) {
+    const now = this.#cfg.now();
+    const first = this.#retryingSince.get(jti) ?? now;
+    if (!this.#retryingSince.has(jti)) {
+      this.#retryingSince.set(jti, first);
+      if (this.#retryingSince.size > this.#cfg.jtiCacheSize) this.#retryingSince.delete(this.#retryingSince.keys().next().value);
+    }
+    if (now - first < this.#cfg.retryWindowMs) return 'wait';
+    this.#retryingSince.delete(jti);
+    this.#attempts.delete(jti);
+    for (const { evt, handler } of retry) {
+      const item = this.#deferred.get(evt.jti) ?? { event: evt, handlers: new Set(), addedAt: now };
+      item.handlers.add(handler);
+      this.#deferred.delete(evt.jti);
+      this.#deferred.set(evt.jti, item);
+    }
+    let dropped = 0;
+    while (this.#deferred.size > this.#cfg.retryListSize) {
+      this.#deferred.delete(this.#deferred.keys().next().value);
+      dropped += 1;
+    }
+    // Once per SET, with a fixed message: no subject, no identifier.
+    this.#emitError(new SSFError('A security event could not be applied to the token cache in time; it was refused '
+      + 'to the transmitter and will be applied again here', { code: 'event_deferred' }), { phase: 'handler', willRetry: true });
+    if (dropped) {
+      this.#emitError(new SSFError('The list of security events to apply again is full; the oldest was dropped',
+        { code: 'event_retry_dropped' }), { phase: 'handler' });
+    }
+    return 'deferred';
   }
 
   /**
@@ -610,10 +664,23 @@ export class SSFReceiver {
    * written to storage for this.
    */
   async #retryDeferred() {
+    const now = this.#cfg.now();
+    let expired = 0;
+    for (const [id, item] of [...this.#deferred]) {
+      if (now - item.addedAt >= this.#cfg.retryListMaxAgeMs) {
+        this.#deferred.delete(id);
+        expired += 1;
+      }
+    }
+    if (expired) {
+      this.#emitError(new SSFError('Security events that could not be applied to the token cache for too long were dropped',
+        { code: 'event_retry_expired' }), { phase: 'handler' });
+    }
     for (const [id, item] of [...this.#deferred]) {
       for (const h of [...item.handlers]) {
         try {
-          await h(item.event);
+          // `deferred`: applied late, so a handler acts only on what existed at the SET's `iat`.
+          await h({ ...item.event, deferred: true });
           item.handlers.delete(h);
         } catch {
           // Still cannot be applied: kept for the next poll or receiveSet(). Logged once, when deferred.
@@ -823,30 +890,12 @@ export class SSFReceiver {
       // yet, a store or key provider that failed). For retryWindowMs from the first such failure it is
       // neither acknowledged nor reported, and not counted against maxDeliveryAttempts, so the transmitter
       // sends it again, maybe to a process that can apply it.
-      const now = this.#cfg.now();
-      const first = this.#retryingSince.get(jti) ?? now;
-      if (!this.#retryingSince.has(jti)) {
-        this.#retryingSince.set(jti, first);
-        if (this.#retryingSince.size > this.#cfg.jtiCacheSize) this.#retryingSince.delete(this.#retryingSince.keys().next().value);
-      }
-      if (now - first < this.#cfg.retryWindowMs) {
+      if (this.#deferOrWait(jti, events, retry) === 'wait') {
         for (const evt of events) this.#seenJtis.delete(evt.jti);
         return;
       }
       // After the window: refused to the transmitter, and the failed handlers kept here to run again.
-      this.#retryingSince.delete(jti);
-      this.#attempts.delete(jti);
-      for (const { evt, handler } of retry) {
-        const item = this.#deferred.get(evt.jti) ?? { event: evt, handlers: new Set() };
-        item.handlers.add(handler);
-        this.#deferred.delete(evt.jti);
-        this.#deferred.set(evt.jti, item);
-      }
-      while (this.#deferred.size > this.#cfg.retryListSize) this.#deferred.delete(this.#deferred.keys().next().value);
       this.#pendingErrs[jti] = { err: 'invalid_request', description: 'The event could not be applied' };
-      // Once per SET, with a fixed message: no subject, no identifier.
-      this.#emitError(new SSFError('A security event could not be applied to the token cache in time; it was refused '
-        + 'to the transmitter and will be applied again here', { code: 'event_deferred' }), { phase: 'handler', willRetry: true });
       return;
     }
     this.#retryingSince.delete(jti);

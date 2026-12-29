@@ -194,6 +194,9 @@ export class SealedStore {
   #namespace;
   /** Keys deleted through a synchronous `delete()` whose encrypted entry is still being removed. */
   #tombstones = new Set();
+  /** Per key, a count of synchronous set()/delete() calls, and of setAsync() calls: which write is newer. */
+  #syncGen = new Map();
+  #asyncGen = new Map();
   /** The keys this instance wrote, and their slots, so `keys()` can name them without the store holding them. */
   #logical = new Map();
   #syncLegacy;
@@ -319,18 +322,25 @@ export class SealedStore {
    * @param {{ createdAt?: number }} [opts]
    */
   async setAsync(key, value, { createdAt } = {}) {
+    this.#asyncGen.set(key, (this.#asyncGen.get(key) ?? 0) + 1);
     this.#tombstones.delete(key);
+    const syncBefore = this.#syncGen.get(key) ?? 0;
     const slot = await this.slotOf(key);
     for (let attempt = 0; attempt < 32; attempt++) {
       const raw = await this.#backend.read(slot);
       const now = Date.now();
       const record = { version: nextVersion(raw?.version), createdAt: createdAt ?? now, lastUsedAt: now, value };
       if (await this.#backend.cas(slot, raw?.version, await this.#encode(slot, record))) {
+        if (this.#syncLegacy && (this.#syncGen.get(key) ?? 0) !== syncBefore) {
+          // A synchronous set() or delete() came in while this write was being sealed: it is the newer
+          // one, so this entry is withdrawn and the plaintext path's value stands.
+          await this.#backend.cas(slot, record.version, undefined);
+          return;
+        }
         this.#logical.set(key, slot);
         // A plaintext value under the caller's key is older than this write and must not come back. It is
-        // removed only now, once the write has succeeded, and not when a synchronous set() or delete()
-        // came in meanwhile (that one is newer, and removes this entry itself).
-        if (this.#syncLegacy && !this.#tombstones.has(key)) this.#backend.remove(key);
+        // removed only now, once the write has succeeded.
+        if (this.#syncLegacy) this.#backend.remove(key);
         return;
       }
     }
@@ -416,12 +426,18 @@ export class SealedStore {
    * happened meanwhile; until then the key reads as absent (or as its plaintext value).
    */
   #dropSealed(key) {
+    const gen = (this.#syncGen.get(key) ?? 0) + 1;
+    this.#syncGen.set(key, gen);
+    const asyncAt = this.#asyncGen.get(key) ?? 0;
     this.#tombstones.add(key);
+    const settle = () => {
+      if (this.#syncGen.get(key) === gen) this.#tombstones.delete(key);
+    };
     this.slotOf(key).then((slot) => {
-      if (!this.#tombstones.has(key)) return;
-      this.#tombstones.delete(key);
-      this.#backend.remove(slot);
-    }, () => { this.#tombstones.delete(key); });
+      // Not when a setAsync() started since: that write is newer than this call.
+      if ((this.#asyncGen.get(key) ?? 0) === asyncAt) this.#backend.remove(slot);
+      settle();
+    }, settle);
   }
 
   toString() { return `[${this.constructor.name}]`; }

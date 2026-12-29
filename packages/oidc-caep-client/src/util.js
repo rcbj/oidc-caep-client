@@ -11,7 +11,7 @@ export function base64url(bytes) {
   return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
-/** Bytes of a base64url string (padding optional). Throws on anything that is not base64url. */
+/** Bytes of a canonical, unpadded base64url string. Throws on anything else (padding, other characters, unused bits set). */
 export function fromBase64url(value) {
   if (typeof value !== 'string' || !/^[A-Za-z0-9_-]*$/.test(value)) throw new TypeError('not base64url');
   const binary = atob(value.replace(/-/g, '+').replace(/_/g, '/'));

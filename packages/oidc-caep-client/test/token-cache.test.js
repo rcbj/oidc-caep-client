@@ -613,7 +613,7 @@ describe('token cache: review fixes', () => {
     assert.equal((await sealed.getAsync('acct')).a, 1);
   });
 
-  it('with a key configured, a plaintext value planted at a raw key is removed, never served', async () => {
+  it('with a key configured, a plaintext value planted at a raw key is removed, never served; the migration path still migrates', async () => {
     const { asSealedStore } = await import('../src/stores.js');
     const app = mapStore();
     const store = asSealedStore(app, { cacheKeyProvider: new StaticCacheKeyProvider({ k1: bytes(32, 1) }, 'k1', index) });
@@ -646,6 +646,33 @@ describe('token cache: review fixes', () => {
     await store.setAsync('k', { v: 'sealed' });
     assert.equal(store.get('k'), undefined, 'removed once it did');
     assert.equal((await store.getAsync('k')).v, 'sealed');
+  });
+
+  it('a synchronous set() during a setAsync() of the same key wins, whichever finishes last', async () => {
+    let release;
+    let gated = false;
+    const provider = new StaticCacheKeyProvider({ k1: bytes(32, 1) }, 'k1', index);
+    const slow = {
+      current: async () => {
+        if (gated) await new Promise((r) => { release = r; });
+        return provider.current();
+      },
+      byId: (kid) => provider.byId(kid),
+      indexKey: () => provider.indexKey(),
+    };
+    const store = new MemoryTokenStore({ cacheKeyProvider: slow });
+    store.set('k', { v: 'old' });
+    await new Promise((r) => setTimeout(r, 5));
+    gated = true;
+    const writing = store.setAsync('k', { v: 'async' });
+    while (!release) await new Promise((r) => setTimeout(r, 1));
+    store.set('k', { v: 'sync' }); // newer than the write being sealed
+    await new Promise((r) => setTimeout(r, 5));
+    gated = false;
+    release();
+    await writing;
+    assert.deepEqual(store.get('k'), { v: 'sync' }, 'the plaintext path keeps the newer value');
+    assert.equal((await store.getAsync('k')).v, 'sync', 'and the library reads the same value');
   });
 
   it('two tabs rotating the IndexedDB key keep each other\'s new keys', async () => {
