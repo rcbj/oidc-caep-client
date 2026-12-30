@@ -585,17 +585,26 @@ export class AccountManager extends Emitter {
   async #onSignal(evt, action) {
     try {
       await this.#load();
+      // Every account the event names is tried, even past one that fails: each that is ended is announced
+      // ('ended' or 'updated') as it goes, and the first failure is thrown once, at the end. A redelivery
+      // then finds the accounts already ended unchanged, and announces only the rest.
+      let failure;
       for (const a of this.list().filter((x) => subjectMatches(signalSubject(evt), this.identity(x.key)))) {
-        // Applied late, from the receiver's retry list: a sign-in after the SET was issued is not what it
-        // is about, so tokens created after its iat (plus retryClockSkewMs) are left alone.
-        if (evt?.deferred && Number.isFinite(evt.iat)) {
-          const entry = await this.#store.getEntry(a.key, { strict: true });
-          // iat is in whole seconds: compare createdAt at the same precision, so the second of the iat counts.
-          if (entry && Math.floor(entry.createdAt / 1000) * 1000 > evt.iat * 1000 + this.#opts.retryClockSkewMs) continue;
+        try {
+          // Applied late, from the receiver's retry list: a sign-in after the SET was issued is not what
+          // it is about, so tokens created after its iat (plus retryClockSkewMs) are left alone.
+          if (evt?.deferred && Number.isFinite(evt.iat)) {
+            const entry = await this.#store.getEntry(a.key, { strict: true });
+            // iat is in whole seconds: compare createdAt at the same precision, so the second of the iat counts.
+            if (entry && Math.floor(entry.createdAt / 1000) * 1000 > evt.iat * 1000 + this.#opts.retryClockSkewMs) continue;
+          }
+          if (action === 'end') await this.#end(a.key, `The identity provider reported ${evt.name ?? 'a security event'}.`, { strict: true });
+          else await this.#tokensGone(a.key, { remove: true, strict: true });
+        } catch (err) {
+          failure ??= err;
         }
-        if (action === 'end') await this.#end(a.key, `The identity provider reported ${evt.name ?? 'a security event'}.`, { strict: true });
-        else await this.#tokensGone(a.key, { remove: true, strict: true });
       }
+      if (failure) throw failure;
     } catch (err) {
       const e = new OIDCClientError('The token cache could not be changed for a security event; it is left for redelivery',
         { code: err?.code === 'cache_key_unavailable' ? 'cache_key_unavailable' : 'cache_unavailable', cause: err });

@@ -1282,6 +1282,41 @@ describe('SSF / CAEP receiver (poll)', () => {
       await r.stop();
     });
 
+    it('a late re-apply uses the earlier of the SET\'s iat and its first failure: an account signed in between survives', async () => {
+      const real = Date.now();
+      let t = real - 300_000; // this receiver's clock: the SET first fails 5 minutes before its iat
+      let down = true;
+      const base = new StaticCacheKeyProvider({ k1: new Uint8Array(32).fill(1) }, 'k1', new Uint8Array(32).fill(3));
+      const provider = {
+        current: () => base.current(),
+        byId: async (kid) => { if (down) throw new Error('KMS unavailable'); return base.byId(kid); },
+        indexKey: () => base.indexKey(),
+      };
+      const client = await newClient();
+      const store = new MemoryTokenStore({ cacheKeyProvider: provider });
+      down = false;
+      const m = await new AccountManager(client, { store, tabStore: new MemoryTokenStore(), broadcast: false }).init();
+      const { url } = await m.addAccount();
+      const signedIn = await m.handleCallback(op.authorize(url, 'alice')); // after the first failure, before the iat
+      const r = await receiver({ pollIntervalMs: 60_000, now: () => t, retryWindowMs: 0 });
+      m.revokeOnSignals(r);
+      r.onError(() => {});
+      await r.start();
+      await settle();
+      const s = stream(r);
+      s.queue.set('late', await signSet(s, { iat: Math.floor(Date.now() / 1000), sub_id: alice(), events: { [RISC.ACCOUNT_DISABLED]: {} } }));
+      down = true;
+      await r.poll();
+      assert.equal(r.deferredCount, 1);
+      down = false;
+      t += 1000;
+      await r.poll();
+      assert.equal(r.deferredCount, 0, 'applied');
+      assert.equal(m.get(signedIn.account.key).status, 'signed-in', 'the account signed in after the first failure survives');
+      await r.stop();
+      m.close();
+    });
+
     it('the log is fixed text, with no subject or identifier, and appears once', async () => {
       let t = 0;
       const lines = [];
@@ -2360,6 +2395,67 @@ describe('token cache with a provider: lifetimes, refresh races, signals, DPoP m
       m.revokeOnSignals(rr);
       await rr.deliver(RISC.ACCOUNT_DISABLED, Subject.issSub(op.issuer, 'dave'), { iat: Date.now() / 1000 - 3600 });
       assert.equal(m.get(fresh.account.key).status, 'ended');
+    });
+
+    it('two accounts, the second\'s removal fails: the first is announced now, the redelivery announces only the second', async () => {
+      const { slotKey } = await import('../src/cache-crypto.js');
+      const client = await newClient();
+      const map = new Map();
+      let failSlot;
+      const app = {
+        get: async (k) => map.get(k),
+        set: async (k, v) => { map.set(k, v); },
+        delete: async (k) => {
+          if (k === failSlot) throw new Error('store unavailable');
+          map.delete(k);
+        },
+      };
+      const m = await tab(client, app);
+      const dave = await add(m, 'dave');
+      const erin = await add(m, 'erin');
+      const ended = [];
+      m.on('ended', (a) => ended.push(a.sub));
+      const rr = fakeReceiver();
+      m.revokeOnSignals(rr);
+      const both = { format: 'aliases', identifiers: [Subject.issSub(op.issuer, 'dave'), Subject.issSub(op.issuer, 'erin')] };
+      failSlot = await slotKey(null, erin.account.key);
+      await assert.rejects(rr.deliver(RISC.ACCOUNT_DISABLED, both), (e) => e.retryable === true);
+      assert.deepEqual(ended, ['dave'], 'the account removed before the failure is announced');
+      assert.equal(m.get(dave.account.key).status, 'ended');
+      assert.equal(m.get(erin.account.key).status, 'signed-in');
+      failSlot = undefined;
+      ended.length = 0;
+      await rr.deliver(RISC.ACCOUNT_DISABLED, both);
+      assert.deepEqual(ended, ['erin'], 'the redelivery announces only the account still to end');
+    });
+
+    it('two accounts, the first unreadable: the second is ended in the same pass, and the pass fails once', async () => {
+      const client = await newClient();
+      const keys = { k2: new Uint8Array(32).fill(2) };
+      let current = 'k2';
+      const provider = {
+        current: async () => ({ kid: current, key: keys[current] }),
+        byId: async (kid) => keys[kid],
+        indexKey: async () => new Uint8Array(32).fill(3),
+      };
+      const store = new MemoryTokenStore({ cacheKeyProvider: provider });
+      const m = await tab(client, store);
+      const dave = await add(m, 'dave'); // its tokens are under k2
+      keys.k1 = new Uint8Array(32).fill(1);
+      current = 'k1';
+      const erin = await add(m, 'erin'); // the list and erin's tokens are under k1
+      delete keys.k2; // and this process no longer holds k2, which dave's tokens are under
+      const rr = fakeReceiver();
+      m.revokeOnSignals(rr);
+      const both = { format: 'aliases', identifiers: [Subject.issSub(op.issuer, 'dave'), Subject.issSub(op.issuer, 'erin')] };
+      let failures = 0;
+      await rr.deliver(RISC.ACCOUNT_DISABLED, both, { iat: Date.now() / 1000 + 120, deferred: true }).catch((e) => {
+        failures += 1;
+        assert.equal(e.code, 'cache_key_unavailable');
+      });
+      assert.equal(failures, 1, 'the pass fails once');
+      assert.equal(m.get(erin.account.key).status, 'ended', 'the readable account is ended in the same pass');
+      assert.notEqual(m.get(dave.account.key).status, 'ended', 'the unreadable one is left for the redelivery');
     });
 
     it('a key provider that fails while an event is applied leaves the account and the event for redelivery', async () => {

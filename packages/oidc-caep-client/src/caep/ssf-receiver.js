@@ -43,7 +43,8 @@ const NAMED_HANDLERS = {
  * @property {Record<string, any>} set  All validated SET claims.
  * @property {string} raw               The SET as received (compact JWS).
  * @property {true} [deferred]          Set when the event is applied again from the retry list (see
- *           `retryWindowMs`): what was created after `iat` is not what the event is about.
+ *           `retryWindowMs`): what was created after `iat` is not what the event is about. `iat` is then
+ *           the earlier of the SET's `iat` and the time its handlers first failed here.
  */
 
 /**
@@ -637,8 +638,11 @@ export class SSFReceiver {
     if (now - first < this.#cfg.retryWindowMs) return 'wait';
     this.#retryingSince.delete(jti);
     this.#attempts.delete(jti);
+    // The iat it is applied with is the earlier of the SET's and the time it first failed here: a SET
+    // whose iat is late (a skewed clock) or missing cannot widen what a late re-apply acts on.
+    const iat = Math.min(Number.isFinite(events[0]?.iat) ? events[0].iat : Infinity, first / 1000);
     for (const { evt, handler } of retry) {
-      const item = this.#deferred.get(evt.jti) ?? { event: evt, handlers: new Set(), addedAt: now };
+      const item = this.#deferred.get(evt.jti) ?? { event: { ...evt, iat }, handlers: new Set(), addedAt: now };
       item.handlers.add(handler);
       this.#deferred.delete(evt.jti);
       this.#deferred.set(evt.jti, item);
