@@ -56,7 +56,15 @@ Two cases keep the entry:
 
 The account list is read strictly. If it is under a key this process does not hold yet, `AccountManager` throws `cache_key_unavailable` and writes nothing, so the list is never taken for an empty one and overwritten.
 
-An event that names an account whose tokens this tab cannot read (they are under a key it does not hold) does not remove them. The other accounts it names are handled as usual, and the event fails once, so the SET is delivered again, maybe to a tab that holds the key. If it goes on the receiver's retry list, the generation of each such entry is recorded with it. When the event is applied again from the list, such an entry is removed, by compare-and-set, only if it still carries the generation recorded, so it is the same sign-in. A new sign-in since then, or an entry that was not recorded, is kept. Entries written before this version carry a generation too, so they are handled the same way.
+Activating an account whose tokens this tab cannot open (they are under a key it does not hold, or the key provider fails) leaves the tokens in the store. In this tab the account shows as `tokens-missing` and has no tokens to use; the shared list is not changed, so a tab that can open the tokens still sees it signed in. `resume()` or `reauthenticate()` signs it in again here. Only tokens that are absent, or broken (they fail authentication under a key this tab holds, and are deleted as they are read), make the account `tokens-missing` for every tab.
+
+An event that names an account whose tokens this tab cannot open (they are under a key it does not hold, or the key provider fails) does not remove them. The other accounts it names are handled as usual, and the event fails once, so the SET is delivered again, maybe to a tab that holds the key. If it goes on the receiver's retry list, a capture goes with it: the generation of each such entry, taken from the account list as it was read then, and handed on even when it names no entry. When the event is applied again from the list:
+
+- an entry the capture names, under a key this tab does not hold, is removed, by compare-and-set, only if it still carries the generation recorded, so it is the same sign-in. While the key provider fails for it, the event stays on the list;
+- an entry the capture does not name is a newer sign-in. It is kept, and that is not a failure: with nothing else pending, the event leaves the list;
+- when the account list could not be read at the first failure, there is no capture. The event stays on the list until a retry can read the list, and that first readable listing becomes the capture; the entries it names are removed by the first rule on a later retry, and entries made after it are kept by the second.
+
+An event leaves the list without being applied only by the list's own bounds: `retryListSize`, and `retryListMaxAgeMs` when it is set (there is no age limit by default). Each drop is logged once, with fixed text. Entries written before this version carry a generation too, so they are handled the same way.
 
 ## Which methods encrypt
 

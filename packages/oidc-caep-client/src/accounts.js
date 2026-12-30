@@ -56,7 +56,8 @@ export const SIGNAL_REVOCATIONS = Object.freeze({
  * @property {string} [preferred_username]
  * @property {'signed-in'|'tokens-missing'|'signed-out'|'ended'} status
  *           `signed-in`: its tokens are in the cache. `tokens-missing`: not signed out, but its cached tokens
- *           could not be used (e.g. expired with no refresh token); `resume()` asks the OP for new ones
+ *           could not be used (e.g. expired with no refresh token), or, in one tab only, this tab cannot open
+ *           them (a key it does not hold, or a key provider that fails); `resume()` asks the OP for new ones
  *           without a screen while its session there lasts. `ended`: ended by the OP, a security event or a
  *           refused refresh; see `endedReason`.
  * @property {string} [endedReason]
@@ -141,6 +142,13 @@ export class AccountManager extends Emitter {
   #accounts = new Map();
   #active;
   #activating;
+  /**
+   * Signed-in accounts whose tokens this tab could not open when it activated them (a key it does not
+   * hold, or a key provider that failed). Shown here as `tokens-missing`; the shared list and the tokens
+   * are left as they are, for the tabs that can open them.
+   * @type {Set<string>}
+   */
+  #unopened = new Set();
   /** The change to the shared list this tab is making, if any (see #load). */
   #mutating;
   #channel;
@@ -210,13 +218,18 @@ export class AccountManager extends Emitter {
 
   /** @returns {Account[]} Every account in this browser, in the order added. */
   list() {
-    return [...this.#accounts.values()].sort((a, b) => a.addedAt - b.addedAt).map((a) => ({ ...a }));
+    return [...this.#accounts.values()].sort((a, b) => a.addedAt - b.addedAt).map((a) => this.#view(a));
   }
 
   /** @param {string} key @returns {Account|undefined} */
   get(key) {
     const a = this.#accounts.get(key);
-    return a && { ...a };
+    return a && this.#view(a);
+  }
+
+  /** A copy of the account as this tab sees it: one whose tokens it could not open needs a sign-in here. */
+  #view(a) {
+    return a.status === 'signed-in' && this.#unopened.has(a.key) ? { ...a, status: 'tokens-missing' } : { ...a };
   }
 
   /** @returns {Account|undefined} This tab's active account (whatever its status). */
@@ -271,7 +284,7 @@ export class AccountManager extends Emitter {
     if (!key || (key !== this.#active && key !== this.#activating)) {
       throw new OIDCClientError('Only the active account\'s tokens can be used; activate the account first', { code: 'not_active' });
     }
-    if (this.#accounts.get(key)?.status !== 'signed-in') {
+    if (this.#accounts.get(key)?.status !== 'signed-in' || this.#unopened.has(key)) {
       throw new OIDCClientError('The active account is not signed in', { code: 'no_tokens' });
     }
     return this.#tokens.getTokenSet(key, opts);
@@ -334,7 +347,11 @@ export class AccountManager extends Emitter {
 
   async #accountRequest(key, intent, opts) {
     const a = this.#mustGet(key);
-    const cached = await this.#tokens.get(key);
+    // Only a hint: tokens this tab cannot open (see #activate) do not stop the request.
+    const cached = await this.#tokens.get(key).catch((err) => {
+      if (err?.code !== 'cache_key_unavailable') throw err;
+      return undefined;
+    });
     return this.#client.createAuthorizationRequest({
       loginHint: this.#opts.loginHint(a),
       idTokenHint: cached?.id_token,
@@ -382,6 +399,7 @@ export class AccountManager extends Emitter {
       delete account.changedAt;
       await this.#tokens.set(key, tokenSet, { schedule: false });
     });
+    this.#unopened.delete(key);
     this.emit(added ? 'added' : 'updated', this.get(key));
     await this.#activate(key);
     return { account: this.get(key), tokenSet, intent: context?.intent ?? 'sign-in', added };
@@ -418,11 +436,25 @@ export class AccountManager extends Emitter {
     if (previous && previous !== key) await this.#deactivate();
     this.#mustGet(key);
     if (this.#accounts.get(key).status === 'signed-in') {
-      let ts = await this.#tokens.get(key);
-      if (ts?.isExpired(this.#opts.refreshSkewSec)) {
-        ts = ts.refresh_token ? await this.#tokens.refresh(key) : undefined;
+      // Strict: tokens this tab cannot open (a key it does not hold, or a key provider that failed) are
+      // not absent. The account needs a sign-in in this tab, and the tokens stay for the tabs that can
+      // open them. Only tokens that are absent, or broken (they fail authentication under a key this tab
+      // holds, and the store deletes them as it reads), make the account `tokens-missing` for every tab.
+      let ts;
+      let unopened = false;
+      try {
+        ts = await this.#tokens.get(key, { strict: true });
+        this.#unopened.delete(key);
+        if (ts?.isExpired(this.#opts.refreshSkewSec)) {
+          ts = ts.refresh_token ? await this.#tokens.refresh(key) : undefined;
+        }
+      } catch (err) {
+        if (err?.code !== 'cache_key_unavailable') throw err;
+        unopened = true;
       }
-      if (!ts) {
+      if (unopened) {
+        this.#unopened.add(key);
+      } else if (!ts) {
         await this.#tokens.delete(key).catch(() => {});
         await this.#mutate(() => this.#setStatus(key, 'tokens-missing'));
       } else if (this.#opts.onActivate) {
@@ -437,7 +469,7 @@ export class AccountManager extends Emitter {
     }
     this.#active = key;
     await this.#tabStore.setAsync(this.#tabKey(), key);
-    if (this.#accounts.get(key)?.status === 'signed-in') {
+    if (this.#accounts.get(key)?.status === 'signed-in' && !this.#unopened.has(key)) {
       await this.#mutate(() => { const a = this.#accounts.get(key); if (a) a.lastUsedAt = Date.now(); });
       await this.#tokens.schedule(key);
     }
@@ -589,11 +621,14 @@ export class AccountManager extends Emitter {
       // ('ended' or 'updated') as it goes, and the first failure is thrown once, at the end. A redelivery
       // then finds the accounts already ended unchanged, and announces only the rest.
       let failure;
-      /** Accounts whose tokens this tab cannot read, by key, with the generation of their entry. */
-      const capture = {};
+      // The capture: the accounts whose tokens this tab cannot open, by key, with the generation of their
+      // entry. It is taken from a list that was read, so it is handed on even when empty; when the list
+      // could not be read (#load threw) there is none, and the receiver keeps the event until a delivery
+      // or a retry can read it. `complete` is false when an entry's generation could not be read.
+      const state = { capture: {}, complete: true };
       for (const a of this.list().filter((x) => subjectMatches(signalSubject(evt), this.identity(x.key)))) {
         try {
-          if (!(await this.#mayApply(a.key, evt, capture))) continue;
+          if (!(await this.#mayApply(a.key, evt, state))) continue;
           if (action === 'end') await this.#end(a.key, `The identity provider reported ${evt.name ?? 'a security event'}.`, { strict: true });
           else await this.#tokensGone(a.key, { remove: true, strict: true });
         } catch (err) {
@@ -601,14 +636,14 @@ export class AccountManager extends Emitter {
         }
       }
       if (failure) {
-        if (Object.keys(capture).length) failure.capture = capture;
+        if (state.complete) failure.capture = state.capture;
         throw failure;
       }
     } catch (err) {
       const e = new OIDCClientError('The token cache could not be changed for a security event; it is left for redelivery',
         { code: err?.code === 'cache_key_unavailable' ? 'cache_key_unavailable' : 'cache_unavailable', cause: err });
       /** @type {any} */ (e).retryable = true;
-      if (err?.capture) /** @type {any} */ (e).capture = err.capture;
+      if (err?.capture !== undefined) /** @type {any} */ (e).capture = err.capture;
       throw e;
     }
   }
@@ -619,26 +654,37 @@ export class AccountManager extends Emitter {
    * Readable tokens: yes, except that an event applied late, from the receiver's retry list, leaves
    * tokens created after its iat (plus retryClockSkewMs) alone.
    *
-   * Tokens this tab cannot read (under a key it does not hold): on time, they are NOT removed; their
-   * generation is recorded in `capture` and the failure thrown, so the SET is delivered again. Applied
-   * late, the receiver hands back what was recorded (`evt.captured`): the entry is removed, by
-   * compare-and-set, only if it still carries the generation recorded, so it is the same sign-in; a newer
-   * sign-in, or an entry that was not recorded, is kept.
+   * Tokens this tab cannot open (under a key it does not hold, or a key provider that failed): on time,
+   * they are NOT removed; their generation is recorded in the capture and the failure thrown, so the SET
+   * is delivered again. Applied late, the receiver hands back the capture (`evt.captured`):
+   * - an entry it recorded, under a key this tab does not hold, is removed by compare-and-set only if it
+   *   still carries the generation recorded (the same sign-in); under a key provider that fails, the
+   *   event stays pending;
+   * - an entry it did not record is a newer sign-in: kept, and not a failure.
+   * Applied late with no capture (the list could not be read when it first failed), this listing is the
+   * capture: what cannot be opened is recorded and the failure thrown, as on time.
    */
-  async #mayApply(key, evt, capture) {
+  async #mayApply(key, evt, state) {
     let entry;
     try {
       entry = await this.#store.getEntry(key, { strict: true });
     } catch (err) {
-      if (!err?.unreadable) throw err;
-      const version = await this.#store.versionOf(key);
+      if (err?.code !== 'cache_key_unavailable') throw err;
+      const captured = evt?.deferred ? evt.captured : undefined;
+      let version;
+      try {
+        version = await this.#store.versionOf(key);
+      } catch (e) {
+        if (!captured) state.complete = false;
+        throw e;
+      }
       const generation = version?.split('.')[0];
-      if (!evt?.deferred) {
-        if (generation) capture[key] = generation;
+      if (!captured) {
+        if (generation) state.capture[key] = generation;
         throw err;
       }
-      const recorded = evt.captured?.[key];
-      if (!recorded || recorded !== generation) return false;
+      if (!generation || captured[key] !== generation) return false;
+      if (!err.unreadable) throw err;
       if (!(await this.#store.deleteIf(key, /** @type {string} */ (version)))) throw err;
       return true;
     }

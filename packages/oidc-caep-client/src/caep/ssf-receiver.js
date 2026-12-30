@@ -43,7 +43,8 @@ const NAMED_HANDLERS = {
  * @property {Record<string, any>} set  All validated SET claims.
  * @property {string} raw               The SET as received (compact JWS).
  * @property {any} [captured]          With `deferred`: what the handler's error carried as `capture` when the
- *           event first went on the retry list.
+ *           event first went on the retry list, or, when it carried none then, the first `capture` a
+ *           later failure of the same handler carried.
  * @property {true} [deferred]          Set when the event is applied again from the retry list (see
  *           `retryWindowMs`): what was created after `iat` is not what the event is about. `iat` is then
  *           the earlier of the SET's `iat` and the time its handlers first failed here.
@@ -675,7 +676,8 @@ export class SSFReceiver {
     for (const { evt, handler, capture } of retry) {
       const item = this.#deferred.get(evt.jti) ?? { event: { ...evt, iat }, handlers: new Map(), addedAt: now };
       // What the handler recorded when the event first went on the list (`capture`) is handed back to it
-      // on every re-apply, as `captured`, and kept from that first time.
+      // on every re-apply, as `captured`, and kept from that first time (or from the first re-apply that
+      // reports one, see #retryDeferred).
       if (!item.handlers.has(handler)) item.handlers.set(handler, capture);
       this.#deferred.delete(evt.jti);
       this.#deferred.set(evt.jti, item);
@@ -737,8 +739,11 @@ export class SSFReceiver {
           // `deferred`: applied late, so a handler acts only on what existed at the SET's `iat`.
           await h({ ...item.event, deferred: true, ...(captured !== undefined ? { captured } : {}) });
           item.handlers.delete(h);
-        } catch {
+        } catch (err) {
           // Still cannot be applied: kept for the next poll or receiveSet(). Logged once, when deferred.
+          // A handler that had no capture when the event went on the list (it could not read what it
+          // records) gets the first one it reports, and keeps it from then on.
+          if (captured === undefined && err?.capture !== undefined) item.handlers.set(h, err.capture);
         }
       }
       this.#deferred.delete(id);
