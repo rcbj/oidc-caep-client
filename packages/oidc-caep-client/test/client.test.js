@@ -1466,7 +1466,7 @@ describe('SSF / CAEP receiver (poll)', () => {
       assert.equal(lines.filter((l) => l.includes('key not held yet')).length, 0, 'the retryable failures are not logged one by one');
     });
 
-    it('the retry list is bounded, the oldest dropped, and that is logged; the defaults are 15 minutes, 10000 and no age limit', async () => {
+    it('the retry list is bounded, the oldest dropped, and that is logged; the defaults are 15 minutes and 10000', async () => {
       let t = 0;
       const errors = [];
       const r = await receiver({ pollIntervalMs: 60_000, now: () => t, retryWindowMs: 0, retryListSize: 2 });
@@ -1495,10 +1495,88 @@ describe('SSF / CAEP receiver (poll)', () => {
       u = 15 * 60_000;
       await d.poll();
       assert.equal(d.deferredCount, 1);
-      u += 60 * 24 * 60 * 60_000; // no age limit by default: still listed after 60 days
-      await d.poll();
-      assert.equal(d.deferredCount, 1);
       await d.stop();
+    });
+
+    it('the default deadline is the first failure + retryWindowMs + the cache lifetime + 60 s: past it an event is dropped, not applied', async () => {
+      const DAY = 86_400_000;
+      const run = async (opts, at) => {
+        let t = 0;
+        let ready = false;
+        let applied = 0;
+        const errors = [];
+        const r = await receiver({ pollIntervalMs: 60_000, now: () => t, retryWindowMs: 60_000, ...opts });
+        r.onSessionRevoked(() => {
+          if (!ready) throw notYet();
+          applied += 1;
+        }).onError((err) => errors.push(err));
+        await r.start();
+        await settle();
+        const s = stream(r);
+        s.queue.set('x', await op.makeSet(s, CAEP.SESSION_REVOKED, {}, alice()));
+        await r.poll(); // the first failure, at 0
+        t = 60_000;
+        await r.poll(); // past the window: listed
+        assert.equal(r.deferredCount, 1);
+        t = at;
+        ready = true;
+        await r.poll();
+        await r.poll();
+        await r.stop();
+        return { applied, expired: errors.filter((e) => e.code === 'event_retry_expired'), left: r.deferredCount };
+      };
+      const deadline = 60_000 + 30 * DAY + 60_000;
+      const inside = await run({}, deadline - 1);
+      assert.equal(inside.applied, 1, 'just inside its deadline: applied');
+      assert.equal(inside.expired.length, 0);
+      const past = await run({}, deadline);
+      assert.equal(past.applied, 0, 'past its deadline: not applied');
+      assert.equal(past.left, 0, 'and dropped');
+      assert.equal(past.expired.length, 1, 'logged once');
+      assert.equal(past.expired[0].message, 'Security events that could not be applied to the token cache for too long were dropped');
+      // The cache's lifetime given by the application, or by revokeOnSignals(); 0 counts as 30 days.
+      assert.equal((await run({ cacheLifetimeMs: DAY }, 60_000 + DAY + 60_000)).applied, 0);
+      assert.equal((await run({ cacheLifetimeMs: DAY }, 60_000 + DAY + 59_999)).applied, 1);
+      assert.equal((await run({ cacheLifetimeMs: 0 }, deadline - 1)).applied, 1);
+      assert.equal((await run({ cacheLifetimeMs: 0 }, deadline)).applied, 0);
+      // An explicit retryListMaxAgeMs wins, counted from the first failure; 0 is no age limit.
+      assert.equal((await run({ retryListMaxAgeMs: 120_000 }, 120_000)).applied, 0);
+      assert.equal((await run({ retryListMaxAgeMs: 120_000 }, 119_999)).applied, 1);
+      assert.equal((await run({ retryListMaxAgeMs: 0 }, 365 * DAY)).applied, 1);
+    });
+
+    it('revokeOnSignals() gives the receiver the cache\'s absolute lifetime, unless the application set one', async () => {
+      const client = await newClient();
+      const given = [];
+      const spy = { onEvent() { return this; }, useCacheLifetime: (ms) => given.push(ms) };
+      const m1 = new AccountManager(client, { store: new MemoryTokenStore(), tabStore: new MemoryTokenStore(), broadcast: false, absoluteLifetime: 3_600_000 });
+      const m2 = new AccountManager(client, { store: new MemoryTokenStore(), tabStore: new MemoryTokenStore(), broadcast: false });
+      m1.revokeOnSignals(spy);
+      m2.revokeOnSignals(spy);
+      assert.deepEqual(given, [3_600_000, 30 * 86_400_000]);
+      m1.close();
+      m2.close();
+      let t = 0;
+      const r = await receiver({ pollIntervalMs: 60_000, now: () => t, retryWindowMs: 0 });
+      const m = new AccountManager(client, { store: new MemoryTokenStore(), tabStore: new MemoryTokenStore(), broadcast: false, absoluteLifetime: 3_600_000 });
+      m.revokeOnSignals(r);
+      let ready = false;
+      let applied = 0;
+      r.onSessionRevoked(() => {
+        if (!ready) throw notYet();
+        applied += 1;
+      }).onError(() => {});
+      await r.start();
+      await settle();
+      const s = stream(r);
+      s.queue.set('y', await op.makeSet(s, CAEP.SESSION_REVOKED, {}, alice()));
+      await r.poll();
+      t = 3_600_000 + 60_000; // the first failure + 0 + one hour + 60 s
+      ready = true;
+      await r.poll();
+      assert.equal(applied, 0, 'dropped at the deadline the cache\'s lifetime gives');
+      await r.stop();
+      m.close();
     });
 
     it('a SET forgotten from the first-failure map is past its window when it fails again', async () => {
@@ -2770,6 +2848,59 @@ describe('token cache with a provider: lifetimes, refresh races, signals, DPoP m
         assert.equal(m.get(dave.account.key).status, 'tokens-missing', 'needs a sign-in in this tab');
         assert.ok(await storeA.getAsync(dave.account.key), 'the tokens are still in the store');
         assert.equal((await tab(client, storeA)).get(dave.account.key).status, 'signed-in');
+      });
+
+      for (const [type, what] of [[RISC.ACCOUNT_DISABLED, 'ended'], [CAEP.TOKEN_CLAIMS_CHANGE, 'tokens dropped']]) {
+        it(`late (${what}): a new sign-in that lands between the removal and the account change survives`, async () => {
+          const { m, storeA, storeB, dave, generation, rr, ended, both, late } = await setup();
+          const value = (await storeA.getEntry(dave.account.key)).value;
+          const backend = storeB.backend;
+          const cas = backend.cas.bind(backend);
+          let armed = true;
+          backend.cas = async (slot, expected, next) => {
+            const ok = await cas(slot, expected, next);
+            if (armed && ok && next === undefined && slot === await storeB.slotOf(dave.account.key)) {
+              armed = false;
+              await storeA.setAsync(dave.account.key, value, { newGeneration: true }); // a new sign-in in process A
+            }
+            return ok;
+          };
+          await rr.deliver(type, both, late({ [dave.account.key]: generation }));
+          assert.equal(armed, false, 'the recorded entry was removed');
+          assert.ok(await storeA.getAsync(dave.account.key), 'the new sign-in\'s tokens are kept');
+          assert.notEqual((await storeA.versionOf(dave.account.key)).split('.')[0], generation);
+          assert.equal(m.get(dave.account.key).status, 'signed-in', 'and the account is left as that sign-in made it');
+          assert.ok(!ended.includes('dave'));
+        });
+      }
+
+      it('a change another tab announces for an account clears what this tab noted about not opening its tokens', async () => {
+        const client = await newClient();
+        const map = new Map();
+        const index = new Uint8Array(32).fill(3);
+        const k1 = new Uint8Array(32).fill(1);
+        const k2 = new Uint8Array(32).fill(2);
+        const storeA = new MemoryTokenStore({ map, cacheKeyProvider: { current: async () => ({ kid: 'k2', key: k2 }), byId: async (kid) => ({ k1, k2 })[kid], indexKey: async () => index } });
+        const onlyK1 = () => new MemoryTokenStore({ map, cacheKeyProvider: new StaticCacheKeyProvider({ k1 }, 'k1', index) });
+        const opts = { broadcast: true, storeKey: 'bc-unopened' };
+        const b = await tab(client, onlyK1(), opts);
+        const erin = await add(b, 'erin');
+        const dave = await add(b, 'dave');
+        const e = await storeA.getEntry(dave.account.key);
+        assert.ok(await storeA.compareAndSet(dave.account.key, e.version, e.value, { createdAt: e.createdAt, lastUsedAt: e.lastUsedAt }));
+        await b.activate(erin.account.key);
+        await b.activate(dave.account.key);
+        assert.equal(b.get(dave.account.key).status, 'tokens-missing');
+        const c = await tab(client, onlyK1(), opts);
+        const keepAlive = setTimeout(() => {}, 5000); // the library's channel does not hold the event loop open
+        const changed = new Promise((resolve) => b.on('change', () => {
+          if (b.get(dave.account.key).status === 'signed-in') resolve();
+        }));
+        await add(c, 'dave'); // a sign-in in another tab, under a key this tab holds
+        await changed;
+        clearTimeout(keepAlive);
+        assert.equal(b.get(dave.account.key).status, 'signed-in');
+        assert.ok(await b.getTokenSet(), 'its tokens can be used here again');
       });
 
       it('activating an account whose tokens are broken under a key this tab holds removes them', async () => {

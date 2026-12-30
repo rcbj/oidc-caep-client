@@ -179,7 +179,7 @@ export class AccountManager extends Emitter {
     this.#storeKey = storeKey;
     if (!Number.isFinite(retryClockSkewMs) || retryClockSkewMs < 0) throw new TypeError('retryClockSkewMs must be 0 or more');
     this.#opts = {
-      maxAccounts, rememberSignedOutDays, refreshSkewSec, onActivate, onDeactivate, onLeave, retryClockSkewMs,
+      maxAccounts, rememberSignedOutDays, refreshSkewSec, onActivate, onDeactivate, onLeave, retryClockSkewMs, absoluteLifetime,
       loginHint: loginHint ?? ((a) => a.preferred_username ?? a.email),
     };
     this.#tokens = new TokenManager(client, { store: this.#store, refreshSkewSec, idleTimeout, absoluteLifetime });
@@ -188,7 +188,7 @@ export class AccountManager extends Emitter {
     this.#tokens.on('lifetime', (key) => { this.#tokensGone(key).catch(() => {}); });
     if (broadcast && typeof BroadcastChannel !== 'undefined') {
       this.#channel = new BroadcastChannel(`oidc-caep-client:${storeKey}`);
-      this.#channel.onmessage = () => { this.#onRemoteChange().catch(() => {}); };
+      this.#channel.onmessage = (msg) => { this.#onRemoteChange(msg?.data?.key).catch(() => {}); };
       this.#channel.unref?.();
     }
   }
@@ -398,7 +398,7 @@ export class AccountManager extends Emitter {
       delete account.endedReason;
       delete account.changedAt;
       await this.#tokens.set(key, tokenSet, { schedule: false });
-    });
+    }, key);
     this.#unopened.delete(key);
     this.emit(added ? 'added' : 'updated', this.get(key));
     await this.#activate(key);
@@ -456,7 +456,7 @@ export class AccountManager extends Emitter {
         this.#unopened.add(key);
       } else if (!ts) {
         await this.#tokens.delete(key).catch(() => {});
-        await this.#mutate(() => this.#setStatus(key, 'tokens-missing'));
+        await this.#mutate(() => this.#setStatus(key, 'tokens-missing'), key);
       } else if (this.#opts.onActivate) {
         this.#activating = key;
         try {
@@ -547,12 +547,16 @@ export class AccountManager extends Emitter {
     return this.#end(key, reason);
   }
 
-  /** `strict`: a failure to delete the tokens is thrown, and the account is left as it was. */
-  async #end(key, reason, { strict = false } = {}) {
+  /**
+   * `strict`: a failure to delete the tokens is thrown, and the account is left as it was. `tokensGone`:
+   * the tokens were removed already (see #leave).
+   */
+  async #end(key, reason, { strict = false, tokensGone = false } = {}) {
     await this.#load();
     const a = this.#accounts.get(key);
     if (!a || (a.status !== 'signed-in' && a.status !== 'tokens-missing')) return a && { ...a };
-    const { account } = await this.#leave(key, 'ended', { revoke: false, reason, strict });
+    const { account, signedInSince } = await this.#leave(key, 'ended', { revoke: false, reason, strict, tokensGone });
+    if (signedInSince) return this.get(key);
     // During its onActivate the account is not active yet; #activate sees the status when the hook returns.
     if (this.#activating !== key) await this.#afterLeaving(key);
     this.emit('ended', account, reason);
@@ -593,12 +597,14 @@ export class AccountManager extends Emitter {
    * deleted (`tokens`), through the shared store, so every tab sees it. Runs beside the receiver's other
    * handlers. Nothing happens for an event the transmitter was not asked for: request the RISC types in
    * the receiver's `eventsRequested` to get them. `new SSFReceiver({ accounts, endOn })` calls this.
-   * @param {{ onEvent: (type: string, handler: (evt: any) => unknown) => unknown }} receiver
+   * @param {{ onEvent: (type: string, handler: (evt: any) => unknown) => unknown, useCacheLifetime?: (ms: number) => void }} receiver
    * @param {{ events?: Record<string, 'end'|'tokens'>, endOn?: string[] }} [opts]  `endOn`: event type
    *        URIs that end the account instead of only dropping its tokens (e.g. `CAEP.CREDENTIAL_CHANGE`).
    * @returns {typeof receiver}
    */
   revokeOnSignals(receiver, { events = SIGNAL_REVOCATIONS, endOn = [] } = {}) {
+    // The receiver's default retry-list deadline counts this cache's absolute lifetime.
+    receiver.useCacheLifetime?.(this.#opts.absoluteLifetime ?? 30 * 86_400_000);
     const actions = { ...events };
     for (const type of endOn) actions[type] = 'end';
     for (const [type, action] of Object.entries(actions)) {
@@ -628,9 +634,13 @@ export class AccountManager extends Emitter {
       const state = { capture: {}, complete: true };
       for (const a of this.list().filter((x) => subjectMatches(signalSubject(evt), this.identity(x.key)))) {
         try {
-          if (!(await this.#mayApply(a.key, evt, state))) continue;
-          if (action === 'end') await this.#end(a.key, `The identity provider reported ${evt.name ?? 'a security event'}.`, { strict: true });
-          else await this.#tokensGone(a.key, { remove: true, strict: true });
+          const may = await this.#mayApply(a.key, evt, state);
+          if (!may) continue;
+          // 'removed': #mayApply has removed the tokens itself, by compare-and-set; what is in the slot now
+          // is a newer sign-in, which is neither read nor removed.
+          const tokensGone = may === 'removed';
+          if (action === 'end') await this.#end(a.key, `The identity provider reported ${evt.name ?? 'a security event'}.`, { strict: true, tokensGone });
+          else await this.#tokensGone(a.key, { remove: !tokensGone, strict: true, removed: tokensGone });
         } catch (err) {
           failure ??= err;
         }
@@ -686,7 +696,7 @@ export class AccountManager extends Emitter {
       if (!generation || captured[key] !== generation) return false;
       if (!err.unreadable) throw err;
       if (!(await this.#store.deleteIf(key, /** @type {string} */ (version)))) throw err;
-      return true;
+      return 'removed';
     }
     // iat is in whole seconds: compare createdAt at the same precision, so the second of the iat counts.
     if (entry && evt?.deferred && Number.isFinite(evt.iat)
@@ -698,16 +708,18 @@ export class AccountManager extends Emitter {
    * The account's tokens are gone (a lifetime passed) or are to go (a claims change): it stays listed as
    * `tokens-missing`, so `resume()` can ask the OP for new ones.
    */
-  async #tokensGone(key, { remove = false, strict = false } = {}) {
+  async #tokensGone(key, { remove = false, strict = false, removed = false } = {}) {
     if (remove && strict) await this.#tokens.delete(key);
     else if (remove) await this.#tokens.delete(key).catch(() => {});
     let changed = false;
-    await this.#mutate(() => {
+    await this.#mutate(async () => {
+      // `removed`: the caller removed them by compare-and-set; an entry there now is a newer sign-in.
+      if (removed && (await this.#store.versionOf(key)) !== undefined) return;
       if (this.#accounts.get(key)?.status === 'signed-in') {
         this.#setStatus(key, 'tokens-missing');
         changed = true;
       }
-    });
+    }, key);
     if (changed) {
       if (this.#active === key) this.#tokens.unschedule(key);
       this.emit('updated', this.get(key));
@@ -734,21 +746,33 @@ export class AccountManager extends Emitter {
   }
 
   /** Runs onLeave, drops the tokens and records the new status. */
-  async #leave(key, status, { revoke, reason, strict = false }) {
+  /**
+   * `tokensGone`: the caller removed the tokens already, by compare-and-set. Whatever is in the slot now is
+   * a newer sign-in: it is not read (no `onLeave` with it) and not removed, and when it is there under the
+   * list's lock the account is left as that sign-in made it (`signedInSince`).
+   */
+  async #leave(key, status, { revoke, reason, strict = false, tokensGone = false }) {
     await this.#load();
     const a = this.#mustGet(key);
-    const cached = await this.#tokens.get(key);
+    const cached = tokensGone ? undefined : await this.#tokens.get(key);
     if (cached && this.#opts.onLeave) {
       await Promise.resolve(this.#opts.onLeave(this.get(key), { getTokenSet: (opts) => this.#tokens.getTokenSet(key, opts) })).catch(() => {});
     }
-    if (strict) await this.#tokens.delete(key, { revoke });
+    if (tokensGone) {
+      // Nothing to delete.
+    } else if (strict) await this.#tokens.delete(key, { revoke });
     else await this.#tokens.delete(key, { revoke }).catch(() => {});
-    await this.#mutate(() => {
+    let signedInSince = false;
+    await this.#mutate(async () => {
+      if (tokensGone && (await this.#store.versionOf(key)) !== undefined) {
+        signedInSince = true;
+        return;
+      }
       this.#setStatus(key, status);
       const x = this.#accounts.get(key);
       if (x && reason !== undefined) x.endedReason = reason;
-    });
-    return { account: this.get(key) ?? { ...a, status }, idToken: cached?.id_token };
+    }, key);
+    return { account: this.get(key) ?? { ...a, status }, idToken: cached?.id_token, signedInSince };
   }
 
   /** When the account that left was this tab's active one, the most recently added signed-in account takes over. */
@@ -798,8 +822,14 @@ export class AccountManager extends Emitter {
     this.emit('change');
   }
 
-  /** Another tab changed the list. When this tab's active account has left, its tokens stop being refreshed here. */
-  async #onRemoteChange() {
+  /**
+   * Another tab changed the list. When this tab's active account has left, its tokens stop being refreshed
+   * here. A change to one account (`changed`: a sign-in, a sign-out, its tokens gone) clears what this tab
+   * noted about not being able to open that account's tokens.
+   * @param {string} [changed]
+   */
+  async #onRemoteChange(changed) {
+    if (typeof changed === 'string') this.#unopened.delete(changed);
     await this.#load();
     const key = this.#active;
     if (key && this.#accounts.get(key)?.status !== 'signed-in') this.#tokens.unschedule(key);
@@ -828,8 +858,13 @@ export class AccountManager extends Emitter {
     this.#accounts = new Map((saved?.accounts ?? []).map((a) => [a.key, a]));
   }
 
-  /** Read-modify-write of the shared list, under a lock shared by the tabs; then tells the other tabs. */
-  async #mutate(fn) {
+  /**
+   * Read-modify-write of the shared list, under a lock shared by the tabs; then tells the other tabs, with
+   * `key` when the change is to that one account.
+   * @param {() => unknown} fn
+   * @param {string} [key]
+   */
+  async #mutate(fn, key) {
     while (this.#mutating) await this.#mutating.catch(() => {});
     const run = withLock(`oidc-caep-client:${this.#storeKey}`, async () => {
       await this.#read();
@@ -842,7 +877,7 @@ export class AccountManager extends Emitter {
     } finally {
       if (this.#mutating === run) this.#mutating = undefined;
     }
-    this.#channel?.postMessage({ type: 'change' });
+    this.#channel?.postMessage(key === undefined ? { type: 'change' } : { type: 'change', key });
   }
 }
 
