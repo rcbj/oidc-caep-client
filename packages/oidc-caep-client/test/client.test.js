@@ -888,8 +888,95 @@ describe('dynamic client registration', () => {
     const sent = op.state.registrations[0];
     assert.equal(sent.body.token_endpoint_auth_method, 'none');
     assert.equal(sent.body.dpop_bound_access_tokens, true);
+    assert.equal(Object.hasOwn(sent.body, 'authorization_grant_profiles_supported'), false);
+    assert.equal(Object.hasOwn(client.config, 'authorizationGrantProfilesSupported'), false);
     assert.equal(sent.authorization, 'Bearer iat');
     assert.equal(client.config.idTokenSignedResponseAlg, 'ES256');
+  });
+
+  it('advertises an authorization grant profile only when the application sets it, with the ID-JAG grant types', async () => {
+    const profile = 'urn:ietf:params:oauth:grant-profile:id-jag';
+    const grants = ['authorization_code', 'urn:ietf:params:oauth:grant-type:token-exchange', 'urn:ietf:params:oauth:grant-type:jwt-bearer'];
+    await assert.rejects(
+      OIDCClient.register(op.metadata, { ...request(), authorization_grant_profiles_supported: [profile] }, { fetch: op.fetch }),
+      /token-exchange/,
+    );
+    assert.equal(op.state.registrations.length, 0);
+    const { client } = await OIDCClient.register(op.metadata, {
+      ...request(),
+      grant_types: grants,
+      authorizationGrantProfilesSupported: [profile],
+    }, { fetch: op.fetch });
+    const sent = op.state.registrations[0];
+    assert.deepEqual(sent.body.authorization_grant_profiles_supported, [profile]);
+    assert.equal(Object.hasOwn(sent.body, 'authorizationGrantProfilesSupported'), false);
+    assert.deepEqual(client.config.authorizationGrantProfilesSupported, [profile]);
+    const fromConfig = await OIDCClient.register(op.metadata, { ...request(), grant_types: grants }, {
+      fetch: op.fetch,
+      authorizationGrantProfilesSupported: [profile],
+    });
+    assert.deepEqual(op.state.registrations.at(-1).body.authorization_grant_profiles_supported, [profile]);
+    assert.deepEqual(fromConfig.client.config.authorizationGrantProfilesSupported, [profile]);
+  });
+
+  it('refuses a profiles list in the registration metadata that disagrees with the config, and stores what it registered', async () => {
+    const profile = 'urn:ietf:params:oauth:grant-profile:id-jag';
+    const grants = ['authorization_code', 'urn:ietf:params:oauth:grant-type:token-exchange', 'urn:ietf:params:oauth:grant-type:jwt-bearer'];
+    await assert.rejects(
+      OIDCClient.register(op.metadata, {
+        ...request(),
+        grant_types: grants,
+        authorization_grant_profiles_supported: ['urn:example:other'],
+      }, { fetch: op.fetch, authorizationGrantProfilesSupported: [profile] }),
+      (e) => /disagree/.test(e.message),
+    );
+    assert.equal(op.state.registrations.length, 0);
+    const { client } = await OIDCClient.register(op.metadata, {
+      ...request(),
+      grant_types: grants,
+      authorization_grant_profiles_supported: [` ${profile} `],
+    }, { fetch: op.fetch, authorizationGrantProfilesSupported: [profile] });
+    assert.deepEqual(op.state.registrations[0].body.authorization_grant_profiles_supported, [profile]);
+    assert.deepEqual(client.config.authorizationGrantProfilesSupported, [profile]);
+  });
+
+  it('stores the requested profiles the server echoes, never more, and never fails over the echo', async () => {
+    const profile = 'urn:ietf:params:oauth:grant-profile:id-jag';
+    const grants = ['authorization_code', 'urn:ietf:params:oauth:grant-type:token-exchange', 'urn:ietf:params:oauth:grant-type:jwt-bearer'];
+    const stored = async (echo, requested) => {
+      op = await createStubProvider({ registrationOverride: echo === undefined ? {} : { authorization_grant_profiles_supported: echo } });
+      const { client } = await OIDCClient.register(op.metadata, {
+        ...request(),
+        grant_types: grants,
+        ...(requested ? { authorization_grant_profiles_supported: requested } : {}),
+      }, { fetch: op.fetch });
+      assert.equal(op.state.registrations.length, 1);
+      return client.config.authorizationGrantProfilesSupported;
+    };
+    const requested = [profile, 'urn:example:a'];
+    // A server that adds ID-JAG does not make this client claim it.
+    assert.deepEqual(await stored([profile, 'urn:example:a'], ['urn:example:a']), ['urn:example:a']);
+    assert.equal(await stored([profile], ['urn:example:a']), undefined);
+    // Narrowed, kept in the requested order.
+    assert.deepEqual(await stored(['urn:example:a'], requested), ['urn:example:a']);
+    assert.deepEqual(await stored(['urn:example:a', ` ${profile} `], requested), requested);
+    // An empty or null echo stores none, and the registration still succeeds.
+    assert.equal(await stored([], requested), undefined);
+    assert.equal(await stored(null, requested), undefined);
+    // A malformed echo is ignored: what was sent is stored.
+    assert.deepEqual(await stored('urn:example:a', requested), requested);
+    assert.deepEqual(await stored([profile, 7], requested), requested);
+    assert.deepEqual(await stored({ profile }, requested), requested);
+    // An echo when nothing was requested is ignored.
+    assert.equal(await stored([profile], undefined), undefined);
+    // A list from the config is narrowed the same way, under either name.
+    for (const name of ['authorizationGrantProfilesSupported', 'authorization_grant_profiles_supported']) {
+      op = await createStubProvider({ registrationOverride: { authorization_grant_profiles_supported: [] } });
+      const { client } = await OIDCClient.register(op.metadata, { ...request(), grant_types: grants }, { fetch: op.fetch, [name]: [profile] });
+      assert.deepEqual(op.state.registrations[0].body.authorization_grant_profiles_supported, [profile]);
+      assert.equal(Object.hasOwn(client.config, 'authorizationGrantProfilesSupported'), false);
+      assert.equal(Object.hasOwn(client.config, 'authorization_grant_profiles_supported'), false);
+    }
   });
 
   it('refuses a confidential registration or a substituted alg', async () => {
