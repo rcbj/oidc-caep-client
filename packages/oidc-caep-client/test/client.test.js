@@ -2905,6 +2905,46 @@ describe('token cache with a provider: lifetimes, refresh races, signals, DPoP m
         });
       }
 
+      /** The shared list as 0.2.12 stored it: no internal sign-in id on any account. */
+      const as0212 = async (storeB) => {
+        const list = await storeB.getAsync('accounts');
+        assert.ok(list?.accounts?.length, 'the shared list');
+        assert.ok(list.accounts.every((x) => '_signInId' in x), 'written with ids by this version');
+        await storeB.setAsync('accounts', { accounts: list.accounts.map(({ _signInId, ...rest }) => rest) });
+      };
+
+      it('late: an account stored by 0.2.12 is still ended when its recorded entry is removed', async () => {
+        const { m, storeA, storeB, dave, generation, rr, ended, both, late } = await setup();
+        await as0212(storeB);
+        await rr.deliver(RISC.ACCOUNT_DISABLED, both, late({ [dave.account.key]: generation }));
+        assert.equal(await storeA.getAsync(dave.account.key), undefined, 'removed');
+        assert.equal(m.get(dave.account.key).status, 'ended');
+        assert.ok(ended.includes('dave'), 'and announced');
+      });
+
+      it('late: an account stored by 0.2.12 is left alone when tokens are back in its slot', async () => {
+        const { m, storeA, storeB, dave, generation, rr, ended, both, late } = await setup();
+        await as0212(storeB);
+        const value = (await storeA.getEntry(dave.account.key)).value;
+        const backend = storeB.backend;
+        const cas = backend.cas.bind(backend);
+        const daveSlot = await storeB.slotOf(dave.account.key);
+        let armed = true;
+        backend.cas = async (slot, expected, next) => {
+          const ok = await cas(slot, expected, next);
+          if (armed && ok && next === undefined && slot === daveSlot) {
+            armed = false;
+            await storeA.setAsync(dave.account.key, value, { newGeneration: true }); // a sign-in in process A
+          }
+          return ok;
+        };
+        await rr.deliver(RISC.ACCOUNT_DISABLED, both, late({ [dave.account.key]: generation }));
+        assert.equal(armed, false, 'the recorded entry was removed');
+        assert.ok(await storeA.getAsync(dave.account.key), 'the tokens back in the slot are kept');
+        assert.equal(m.get(dave.account.key).status, 'signed-in');
+        assert.ok(!ended.includes('dave'));
+      });
+
       it('late: a new sign-in that signs out again before the account change keeps its sign-out', async () => {
         const { m, storeB, dave, generation, rr, ended, both, late } = await setup();
         const backend = storeB.backend;
@@ -2940,8 +2980,15 @@ describe('token cache with a provider: lifetimes, refresh races, signals, DPoP m
         const MEMBERS = new Set(['key', 'addedAt', 'lastUsedAt', 'status', 'changedAt', 'endedReason',
           'iss', 'sub', 'sid', 'name', 'given_name', 'family_name', 'preferred_username', 'email',
           'email_verified', 'phone_number', 'phone_number_verified', 'picture', 'acr', 'amr', 'auth_time']);
-        const m = await tab(await newClient(), new MemoryTokenStore());
         const seen = [];
+        const given = { loginHint: 0, onActivate: 0, onLeave: 0, onDeactivate: 0 };
+        const hook = (name) => (x) => {
+          given[name] += 1;
+          seen.push(x);
+        };
+        const m = await tab(await newClient(), new MemoryTokenStore(), {
+          loginHint: hook('loginHint'), onActivate: hook('onActivate'), onLeave: hook('onLeave'), onDeactivate: hook('onDeactivate'),
+        });
         for (const name of ['added', 'updated', 'activated', 'signed-out', 'ended', 'forgotten']) {
           m.on(name, (...args) => { for (const x of args) if (x && typeof x === 'object' && 'key' in x) seen.push(x); });
         }
@@ -2950,9 +2997,11 @@ describe('token cache with a provider: lifetimes, refresh races, signals, DPoP m
         await add(m, 'dave'); // a second sign-in of a listed person
         await m.end(erin.account.key, 'test');
         await m.signOut(dave.account.key, { endSession: false });
+        await m.resume(erin.account.key); // loginHint, for a listed account
         await m.forget(dave.account.key);
         const all = [...m.list(), m.get(erin.account.key), erin.account, dave.account, ...seen];
         assert.ok(seen.length >= 6);
+        for (const [name, n] of Object.entries(given)) assert.ok(n > 0, `${name} was given an Account`);
         for (const x of all) {
           for (const k of Object.keys(x)) assert.ok(MEMBERS.has(k), `unexpected member ${k}`);
           const json = JSON.parse(JSON.stringify(x));
