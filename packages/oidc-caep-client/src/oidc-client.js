@@ -51,9 +51,12 @@ const ENDPOINTS = ['issuer', 'authorization_endpoint', 'token_endpoint', 'jwks_u
  * @property {string|string[]} [resource]       RFC 8707 resource indicator(s): audience-restricts the tokens.
  * @property {string} [idTokenSignedResponseAlg] Expected ID token `alg` (default RS256).
  * @property {'auto'|'always'|'never'} [par]    Pushed Authorization Requests (RFC 9126). Default "auto": used when advertised.
- * @property {boolean|{ key?: DPoPKey, keyStore?: import('./dpop.js').KeyStore, alg?: string }} [dpop]
- *           DPoP (RFC 9449). `true` generates a non-extractable key kept in memory; pass `keyStore`
- *           (e.g. `new IndexedDBKeyStore()`) to keep it across page loads.
+ * @property {boolean|'auto'|'always'|'never'|{ mode?: 'auto'|'always', key?: DPoPKey, keyStore?: import('./dpop.js').KeyStore, alg?: string }} [dpop]
+ *           DPoP (RFC 9449). Default off (`false`), because a DPoP-bound token is refused by a resource
+ *           server that does not accept DPoP. `true` or `'always'` generates a non-extractable key kept in
+ *           memory; `'auto'` does the same only when the provider advertises
+ *           `dpop_signing_alg_values_supported`, and is off otherwise. Pass `keyStore` (e.g.
+ *           `new IndexedDBKeyStore()`) to keep the key across page loads, and `mode` to choose `'auto'`.
  * @property {string} [userinfoSignedResponseAlg] The only `alg` a signed UserInfo response may use. Default: any asymmetric algorithm.
  * @property {Record<string, any>[]} [decryptionKeys] This client's private encryption JWKs (`generateEncryptionKey`).
  *           With them, an encrypted (nested) ID token or UserInfo response is decrypted and its inner JWS then
@@ -123,7 +126,7 @@ export class OIDCClient extends Emitter {
       allowInsecureRequests: false,
       ...config,
       decryptionKeys: config.decryptionKeys ? [...config.decryptionKeys] : [],
-      requireDpop: config.requireDpop ?? !!config.dpop,
+      requireDpop: config.requireDpop ?? (!!config.dpop && config.dpop !== 'never'),
       issuer: config.issuer ?? config.metadata.issuer,
       signals: config.signals ?? true,
     };
@@ -162,7 +165,7 @@ export class OIDCClient extends Emitter {
   static async register(providerMetadata, clientMetadata, { initialAccessToken, ...config } = {}) {
     validateOpenIdProviderMetadata(providerMetadata);
     const request = { ...clientMetadata, token_endpoint_auth_method: 'none' };
-    if (config.dpop && request.dpop_bound_access_tokens === undefined) request.dpop_bound_access_tokens = true;
+    if (dpopMode(config.dpop, providerMetadata) && request.dpop_bound_access_tokens === undefined) request.dpop_bound_access_tokens = true;
     const registration = await registerClient(providerMetadata, request, {
       initialAccessToken,
       allowInsecureRequests: config.allowInsecureRequests,
@@ -247,7 +250,7 @@ export class OIDCClient extends Emitter {
     this.#usePar = !!parEndpoint && (c.par === 'always' || c.par === 'auto' || m.require_pushed_authorization_requests);
 
     // DPoP (RFC 9449).
-    if (c.dpop) {
+    if (dpopMode(c.dpop, m)) {
       const opts = typeof c.dpop === 'object' ? c.dpop : {};
       const offered = m.dpop_signing_alg_values_supported;
       const named = opts.key?.alg ?? opts.alg;
@@ -369,7 +372,7 @@ export class OIDCClient extends Emitter {
       for (const [k, v] of query) url.searchParams.append(k, v);
     }
 
-    c.transactionStore.set(state, {
+    await putTransaction(c.transactionStore, state, {
       state,
       nonce,
       codeVerifier,
@@ -421,7 +424,7 @@ export class OIDCClient extends Emitter {
     // STATE: look up and REMOVE the transaction (single use), then check it thoroughly.
     const returned = p.get('state');
     if (!returned) throw new ValidationError('state missing from authorization response', { code: 'state_missing' });
-    const transaction = c.transactionStore.take(returned);
+    const transaction = await takeTransaction(c.transactionStore, returned);
     if (!transaction) {
       throw new ValidationError(this.#usedStates.has(returned)
         ? 'This authorization response was already used (state replayed)'
@@ -670,7 +673,7 @@ export class OIDCClient extends Emitter {
     const url = new URL(this.metadata.end_session_endpoint);
     const params = { id_token_hint: idTokenHint, post_logout_redirect_uri: redirect, client_id: this.#config.clientId, logout_hint: logoutHint, state: redirect ? state : undefined };
     for (const [k, v] of Object.entries(params)) if (v) url.searchParams.set(k, v);
-    if (redirect) this.#config.transactionStore.set(`logout:${state}`, { state, context, createdAt: Date.now() });
+    if (redirect) await putTransaction(this.#config.transactionStore, `logout:${state}`, { state, context, createdAt: Date.now() });
     return { url: url.href, state };
   }
 
@@ -692,7 +695,7 @@ export class OIDCClient extends Emitter {
   async completeEndSession(response) {
     const returned = toParams(response).get('state');
     if (!returned) throw new ValidationError('state missing from logout response', { code: 'state_missing' });
-    const held = this.#config.transactionStore.take(`logout:${returned}`);
+    const held = await takeTransaction(this.#config.transactionStore, `logout:${returned}`);
     if (!held || !(await timingSafeEqual(returned, held.state))) throw new ValidationError('Unknown or already-used logout state', { code: 'state_mismatch' });
     if (Date.now() - held.createdAt > this.#config.transactionTtlSec * 1000) throw new ValidationError('The logout took too long', { code: 'transaction_expired' });
     return { context: held.context };
@@ -909,4 +912,36 @@ async function tokenHash(value, { alg }) {
     d = await digest(value, hash);
   }
   return base64url(d.subarray(0, d.length / 2));
+}
+
+/**
+ * Whether DPoP is on for a provider: `true`/`'always'` (or an object without `mode: 'auto'`) always,
+ * `'auto'` only when the provider advertises `dpop_signing_alg_values_supported`.
+ * @param {unknown} dpop  The `dpop` option.
+ * @param {Record<string, any>|undefined} metadata
+ * @returns {boolean}
+ */
+function dpopMode(dpop, metadata) {
+  if (!dpop || dpop === 'never') return false;
+  const auto = dpop === 'auto' || (typeof dpop === 'object' && /** @type {any} */ (dpop).mode === 'auto');
+  if (!auto) return true;
+  const offered = metadata?.dpop_signing_alg_values_supported;
+  return Array.isArray(offered) && offered.length > 0;
+}
+
+/**
+ * Keeps a transaction: through `setAsync` (encrypted) where the store has it, else its `set`.
+ * @param {any} store @param {string} id @param {Record<string, any>} transaction
+ */
+async function putTransaction(store, id, transaction) {
+  if (typeof store.setAsync === 'function') await store.setAsync(id, transaction);
+  else await store.set(id, transaction);
+}
+
+/**
+ * Reads and removes a transaction: through `takeAsync` where the store has it, else its `take`.
+ * @param {any} store @param {string} id
+ */
+async function takeTransaction(store, id) {
+  return typeof store.takeAsync === 'function' ? store.takeAsync(id) : store.take(id);
 }

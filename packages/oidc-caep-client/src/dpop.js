@@ -128,6 +128,13 @@ export class DPoPKey {
     return key;
   }
 
+  /** What JSON, `String()` and `util.inspect()` show of a key: the public half only, never the private key. */
+  toJSON() { return { alg: this.alg, thumbprint: this.thumbprint, publicJwk: this.publicJwk, extractable: this.extractable }; }
+
+  toString() { return `[DPoPKey ${this.alg} ${this.thumbprint}]`; }
+
+  [Symbol.for('nodejs.util.inspect.custom')]() { return `DPoPKey ${JSON.stringify(this.toJSON())}`; }
+
   /**
    * Creates a DPoP proof JWT (RFC 9449 §4.2).
    * @param {{ method: string, url: string, nonce?: string, accessToken?: string }} opts

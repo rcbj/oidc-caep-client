@@ -11,7 +11,10 @@ export class OIDCClientError extends Error {
     this.name = this.constructor.name;
     this.code = code;
     this.status = status;
-    this.response = response;
+    // The provider's answer, for code that needs it. NOT ENUMERABLE: it can hold a client secret, a
+    // registration access token or a token, and `util.inspect`, `JSON.stringify` and error reporters
+    // walk enumerable members. Read `err.response` to get it.
+    Object.defineProperty(this, 'response', { value: response, writable: true, configurable: true, enumerable: false });
   }
 }
 

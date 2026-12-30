@@ -1,6 +1,7 @@
+import { CAEP, RISC } from './caep/constants.js';
 import { subjectMatches } from './caep/subjects.js';
 import { OAuthError, OIDCClientError } from './errors.js';
-import { IndexedDBTokenStore, MemoryTokenStore, WebStorageTokenStore } from './stores.js';
+import { asSealedStore, IndexedDBTokenStore, MemoryTokenStore, WebStorageTokenStore } from './stores.js';
 import { TokenManager } from './token-manager.js';
 import { base64url, digest, Emitter, withLock } from './util.js';
 
@@ -23,6 +24,26 @@ export const INTERACTION_REQUIRED = Object.freeze(['login_required', 'interactio
 export function needsInteraction(err) {
   return err instanceof OAuthError && INTERACTION_REQUIRED.includes(err.error);
 }
+
+/**
+ * What `revokeOnSignals()` does on each Shared Signals event by default: `end` ends every account the
+ * event's subject names (a session-scoped subject names only the account signed in with that session) and
+ * deletes its tokens; `tokens` deletes the cached tokens only, leaving the account listed and signed in
+ * at the OP (`tokens-missing`), so that `resume()` asks the OP for new tokens. The events that do not
+ * end a session by themselves (a credential change, new claims, a changed identifier) only drop tokens;
+ * name them in `endOn` to end the account instead.
+ * @type {Readonly<Record<string, 'end'|'tokens'>>}
+ */
+export const SIGNAL_REVOCATIONS = Object.freeze({
+  [CAEP.SESSION_REVOKED]: 'end',
+  [CAEP.CREDENTIAL_CHANGE]: 'tokens',
+  [CAEP.TOKEN_CLAIMS_CHANGE]: 'tokens',
+  [RISC.SESSIONS_REVOKED]: 'end',
+  [RISC.ACCOUNT_DISABLED]: 'end',
+  [RISC.ACCOUNT_PURGED]: 'end',
+  [RISC.CREDENTIAL_COMPROMISE]: 'end',
+  [RISC.IDENTIFIER_CHANGED]: 'tokens',
+});
 
 /**
  * @typedef {object} Account  One person signed in through this client in this browser. Holds no token.
@@ -74,6 +95,16 @@ export function needsInteraction(err) {
  * @property {AccountHook} [onLeave]  Runs before an account's tokens are deleted by `signOut()` or `end()`
  *           (e.g. to delete its CAEP stream while its tokens still work).
  * @property {boolean} [broadcast]  Tell this origin's other tabs about changes (BroadcastChannel). Default true.
+ * @property {import('./cache-crypto.js').CacheKeyProvider} [cacheKeyProvider]  Encrypts an application-supplied
+ *           `store` or `tabStore` (this library's stores encrypt with keys of their own). Default none: an
+ *           application store is kept in plaintext, with one console warning.
+ * @property {number} [idleTimeout]       Milliseconds an account's tokens may go unused. Default 24 h; 0: no limit.
+ * @property {number} [absoluteLifetime]  Milliseconds an account's tokens may be kept after sign-in, across
+ *           refreshes. Default 30 days; 0: no limit.
+ * @property {number} [retryClockSkewMs]  When a security event is applied late, from the receiver's retry
+ *           list, it also acts on accounts whose tokens were created up to this long after the SET's `iat`:
+ *           the transmitter's clock and this browser's can differ, and signing a new sign-in out once more is
+ *           the safer error than missing a revocation. Default 60000; 0: no tolerance.
  */
 
 /**
@@ -120,7 +151,8 @@ export class AccountManager extends Emitter {
    */
   constructor(client, {
     store, tabStore, storeKey = 'accounts', refreshSkewSec = 60, maxAccounts = 10, rememberSignedOutDays = 30,
-    loginHint, onActivate, onDeactivate, onLeave, broadcast = true,
+    loginHint, onActivate, onDeactivate, onLeave, broadcast = true, cacheKeyProvider, idleTimeout, absoluteLifetime,
+    retryClockSkewMs = 60_000,
   } = {}) {
     super();
     this.#client = client;
@@ -128,20 +160,24 @@ export class AccountManager extends Emitter {
     // tokens kept across browser restarts are only defensible when they are DPoP-bound to a key script
     // can't read out. Without DPoP the default is memory: a reload resumes with prompt=none instead.
     const bound = !!client.dpopKey;
-    this.#store = store ?? (bound && typeof indexedDB !== 'undefined' ? new IndexedDBTokenStore() : new MemoryTokenStore());
+    this.#store = asSealedStore(store ?? (bound && typeof indexedDB !== 'undefined' ? new IndexedDBTokenStore() : new MemoryTokenStore()),
+      { cacheKeyProvider, namespace: storeKey });
     if (store && !bound && !(store instanceof MemoryTokenStore)) {
       console.warn('[oidc-caep-client] AccountManager: tokens are kept in persistent browser storage without DPoP. '
         + 'Any script in the page can read them and use them anywhere; turn on DPoP or use MemoryTokenStore.');
     }
-    this.#tabStore = tabStore ?? (globalThis.sessionStorage ? new WebStorageTokenStore({ prefix: 'oidc-caep-client:tab:' }) : new MemoryTokenStore());
+    this.#tabStore = asSealedStore(tabStore ?? (globalThis.sessionStorage ? new WebStorageTokenStore({ prefix: 'oidc-caep-client:tab:' }) : new MemoryTokenStore()),
+      { cacheKeyProvider, namespace: `tab:${storeKey}` });
     this.#storeKey = storeKey;
+    if (!Number.isFinite(retryClockSkewMs) || retryClockSkewMs < 0) throw new TypeError('retryClockSkewMs must be 0 or more');
     this.#opts = {
-      maxAccounts, rememberSignedOutDays, refreshSkewSec, onActivate, onDeactivate, onLeave,
+      maxAccounts, rememberSignedOutDays, refreshSkewSec, onActivate, onDeactivate, onLeave, retryClockSkewMs,
       loginHint: loginHint ?? ((a) => a.preferred_username ?? a.email),
     };
-    this.#tokens = new TokenManager(client, { store: this.#store, refreshSkewSec });
+    this.#tokens = new TokenManager(client, { store: this.#store, refreshSkewSec, idleTimeout, absoluteLifetime });
     this.#tokens.on('refreshed', (key, ts) => { this.#onRefreshed(key, ts).catch(() => {}); });
     this.#tokens.on('expired', (key) => { this.end(key, 'Its tokens could not be renewed.').catch(() => {}); });
+    this.#tokens.on('lifetime', (key) => { this.#tokensGone(key).catch(() => {}); });
     if (broadcast && typeof BroadcastChannel !== 'undefined') {
       this.#channel = new BroadcastChannel(`oidc-caep-client:${storeKey}`);
       this.#channel.onmessage = () => { this.#onRemoteChange().catch(() => {}); };
@@ -161,7 +197,7 @@ export class AccountManager extends Emitter {
         if (a.status === 'signed-out' && (a.changedAt ?? 0) < forgetBefore) this.#accounts.delete(a.key);
       }
     });
-    const remembered = await this.#tabStore.get(this.#tabKey());
+    const remembered = await this.#tabStore.getAsync(this.#tabKey());
     if (remembered && this.#accounts.has(remembered)) {
       try {
         await this.#activate(remembered);
@@ -400,7 +436,7 @@ export class AccountManager extends Emitter {
       }
     }
     this.#active = key;
-    await this.#tabStore.set(this.#tabKey(), key);
+    await this.#tabStore.setAsync(this.#tabKey(), key);
     if (this.#accounts.get(key)?.status === 'signed-in') {
       await this.#mutate(() => { const a = this.#accounts.get(key); if (a) a.lastUsedAt = Date.now(); });
       await this.#tokens.schedule(key);
@@ -414,7 +450,7 @@ export class AccountManager extends Emitter {
     if (!key) return;
     this.#tokens.unschedule(key);
     this.#active = undefined;
-    await this.#tabStore.delete(this.#tabKey());
+    await this.#tabStore.deleteAsync(this.#tabKey());
     const a = this.get(key);
     if (a) await Promise.resolve(this.#opts.onDeactivate?.(a)).catch(() => {});
   }
@@ -476,10 +512,15 @@ export class AccountManager extends Emitter {
    * @returns {Promise<Account|undefined>}
    */
   async end(key, reason) {
+    return this.#end(key, reason);
+  }
+
+  /** `strict`: a failure to delete the tokens is thrown, and the account is left as it was. */
+  async #end(key, reason, { strict = false } = {}) {
     await this.#load();
     const a = this.#accounts.get(key);
     if (!a || (a.status !== 'signed-in' && a.status !== 'tokens-missing')) return a && { ...a };
-    const { account } = await this.#leave(key, 'ended', { revoke: false, reason });
+    const { account } = await this.#leave(key, 'ended', { revoke: false, reason, strict });
     // During its onActivate the account is not active yet; #activate sees the status when the hook returns.
     if (this.#activating !== key) await this.#afterLeaving(key);
     this.emit('ended', account, reason);
@@ -503,11 +544,94 @@ export class AccountManager extends Emitter {
     await this.#tokens.delete(key).catch(() => {});
     if (this.#active === key) {
       this.#active = undefined;
-      await this.#tabStore.delete(this.#tabKey());
+      await this.#tabStore.deleteAsync(this.#tabKey());
       this.emit('activated', undefined, removed);
     }
     this.emit('forgotten', removed);
     this.emit('change');
+  }
+
+  // ---------------------------------------------------------------------------
+  // Shared Signals
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Has `receiver` act on this browser's cache: for each event type in `events` (default
+   * `SIGNAL_REVOCATIONS`), every account the event's subject names is ended (`end`) or has its tokens
+   * deleted (`tokens`), through the shared store, so every tab sees it. Runs beside the receiver's other
+   * handlers. Nothing happens for an event the transmitter was not asked for: request the RISC types in
+   * the receiver's `eventsRequested` to get them. `new SSFReceiver({ accounts, endOn })` calls this.
+   * @param {{ onEvent: (type: string, handler: (evt: any) => unknown) => unknown }} receiver
+   * @param {{ events?: Record<string, 'end'|'tokens'>, endOn?: string[] }} [opts]  `endOn`: event type
+   *        URIs that end the account instead of only dropping its tokens (e.g. `CAEP.CREDENTIAL_CHANGE`).
+   * @returns {typeof receiver}
+   */
+  revokeOnSignals(receiver, { events = SIGNAL_REVOCATIONS, endOn = [] } = {}) {
+    const actions = { ...events };
+    for (const type of endOn) actions[type] = 'end';
+    for (const [type, action] of Object.entries(actions)) {
+      if (action !== 'end' && action !== 'tokens') throw new TypeError(`Unknown action "${action}" for ${type}`);
+      receiver.onEvent(type, (evt) => this.#onSignal(evt, action));
+    }
+    return receiver;
+  }
+
+  /**
+   * One security event. Any failure to read or change the cache (a key this process does not hold yet, a
+   * key provider or store that failed) is thrown, marked `retryable`, so the receiver neither acknowledges
+   * the SET nor reports it, and the transmitter sends it again. Applying an event twice changes nothing
+   * the second time.
+   */
+  async #onSignal(evt, action) {
+    try {
+      await this.#load();
+      // Every account the event names is tried, even past one that fails: each that is ended is announced
+      // ('ended' or 'updated') as it goes, and the first failure is thrown once, at the end. A redelivery
+      // then finds the accounts already ended unchanged, and announces only the rest.
+      let failure;
+      for (const a of this.list().filter((x) => subjectMatches(signalSubject(evt), this.identity(x.key)))) {
+        try {
+          // Applied late, from the receiver's retry list: a sign-in after the SET was issued is not what
+          // it is about, so tokens created after its iat (plus retryClockSkewMs) are left alone.
+          if (evt?.deferred && Number.isFinite(evt.iat)) {
+            const entry = await this.#store.getEntry(a.key, { strict: true });
+            // iat is in whole seconds: compare createdAt at the same precision, so the second of the iat counts.
+            if (entry && Math.floor(entry.createdAt / 1000) * 1000 > evt.iat * 1000 + this.#opts.retryClockSkewMs) continue;
+          }
+          if (action === 'end') await this.#end(a.key, `The identity provider reported ${evt.name ?? 'a security event'}.`, { strict: true });
+          else await this.#tokensGone(a.key, { remove: true, strict: true });
+        } catch (err) {
+          failure ??= err;
+        }
+      }
+      if (failure) throw failure;
+    } catch (err) {
+      const e = new OIDCClientError('The token cache could not be changed for a security event; it is left for redelivery',
+        { code: err?.code === 'cache_key_unavailable' ? 'cache_key_unavailable' : 'cache_unavailable', cause: err });
+      /** @type {any} */ (e).retryable = true;
+      throw e;
+    }
+  }
+
+  /**
+   * The account's tokens are gone (a lifetime passed) or are to go (a claims change): it stays listed as
+   * `tokens-missing`, so `resume()` can ask the OP for new ones.
+   */
+  async #tokensGone(key, { remove = false, strict = false } = {}) {
+    if (remove && strict) await this.#tokens.delete(key);
+    else if (remove) await this.#tokens.delete(key).catch(() => {});
+    let changed = false;
+    await this.#mutate(() => {
+      if (this.#accounts.get(key)?.status === 'signed-in') {
+        this.#setStatus(key, 'tokens-missing');
+        changed = true;
+      }
+    });
+    if (changed) {
+      if (this.#active === key) this.#tokens.unschedule(key);
+      this.emit('updated', this.get(key));
+      this.emit('change');
+    }
   }
 
   /** Cancels refresh timers and stops listening to other tabs (call on shutdown). */
@@ -529,14 +653,15 @@ export class AccountManager extends Emitter {
   }
 
   /** Runs onLeave, drops the tokens and records the new status. */
-  async #leave(key, status, { revoke, reason }) {
+  async #leave(key, status, { revoke, reason, strict = false }) {
     await this.#load();
     const a = this.#mustGet(key);
     const cached = await this.#tokens.get(key);
     if (cached && this.#opts.onLeave) {
       await Promise.resolve(this.#opts.onLeave(this.get(key), { getTokenSet: (opts) => this.#tokens.getTokenSet(key, opts) })).catch(() => {});
     }
-    await this.#tokens.delete(key, { revoke }).catch(() => {});
+    if (strict) await this.#tokens.delete(key, { revoke });
+    else await this.#tokens.delete(key, { revoke }).catch(() => {});
     await this.#mutate(() => {
       this.#setStatus(key, status);
       const x = this.#accounts.get(key);
@@ -599,7 +724,7 @@ export class AccountManager extends Emitter {
     if (key && this.#accounts.get(key)?.status !== 'signed-in') this.#tokens.unschedule(key);
     if (key && !this.#accounts.has(key)) {
       this.#active = undefined;
-      await this.#tabStore.delete(this.#tabKey());
+      await this.#tabStore.deleteAsync(this.#tabKey());
       this.emit('activated', undefined, undefined);
     }
     this.emit('change');
@@ -616,7 +741,9 @@ export class AccountManager extends Emitter {
   }
 
   async #read() {
-    const saved = await this.#store.get(this.#storeKey);
+    // Strict: a list this process cannot read yet (written under a key it does not hold) must not be taken
+    // for an empty one, or the next #mutate would write an empty list over every account in it.
+    const saved = (await this.#store.getEntry(this.#storeKey, { strict: true }))?.value;
     this.#accounts = new Map((saved?.accounts ?? []).map((a) => [a.key, a]));
   }
 
@@ -626,7 +753,7 @@ export class AccountManager extends Emitter {
     const run = withLock(`oidc-caep-client:${this.#storeKey}`, async () => {
       await this.#read();
       await fn();
-      await this.#store.set(this.#storeKey, { accounts: [...this.#accounts.values()] });
+      await this.#store.setAsync(this.#storeKey, { accounts: [...this.#accounts.values()] });
     });
     this.#mutating = run;
     try {
@@ -652,4 +779,16 @@ function pick(obj, keys) {
   const out = {};
   for (const k of keys) if (obj[k] !== undefined) out[k] = obj[k];
   return out;
+}
+
+/**
+ * The subject a security event's accounts are found by. Only a CAEP session-revoked event is about one
+ * session; for every other event a complex subject's `user` is the whole account, so its `session` (and
+ * any other member) does not narrow it to one sign-in.
+ * @param {any} evt
+ */
+function signalSubject(evt) {
+  const subject = evt?.subject;
+  if (evt?.type === CAEP.SESSION_REVOKED || subject?.format !== 'complex' || !subject.user) return subject;
+  return subject.user;
 }
