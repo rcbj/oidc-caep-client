@@ -12,6 +12,11 @@ import { CAEP, DELIVERY, eventName, SSF } from './constants.js';
 /**
  * Named handler slots. Each maps to one event type URI and gets a matching `on<Name>(handler)` method.
  */
+/** The token cache's absolute lifetime when none is given (TokenManager's default), and when it has none. */
+const DEFAULT_CACHE_LIFETIME_MS = 30 * 86_400_000;
+/** Added to the default retry-list deadline, for clocks that differ. */
+const DEADLINE_MARGIN_MS = 60_000;
+
 const NAMED_HANDLERS = {
   sessionRevoked: CAEP.SESSION_REVOKED,
   tokenClaimsChange: CAEP.TOKEN_CLAIMS_CHANGE,
@@ -42,6 +47,9 @@ const NAMED_HANDLERS = {
  * @property {string|undefined} txn
  * @property {Record<string, any>} set  All validated SET claims.
  * @property {string} raw               The SET as received (compact JWS).
+ * @property {any} [captured]          With `deferred`: what the handler's error carried as `capture` when the
+ *           event first went on the retry list, or, when it carried none then, the first `capture` a
+ *           later failure of the same handler carried.
  * @property {true} [deferred]          Set when the event is applied again from the retry list (see
  *           `retryWindowMs`): what was created after `iat` is not what the event is about. `iat` is then
  *           the earlier of the SET's `iat` and the time its handlers first failed here.
@@ -137,9 +145,13 @@ const SSF_URL_MEMBERS = ['jwks_uri', 'configuration_endpoint', 'status_endpoint'
  *           later poll and `receiveSet()` until they succeed. Default 900000 (15 minutes).
  * @property {number} [retryListSize] How many such events the list holds; the oldest is dropped, and that is
  *           logged. Default 10000.
- * @property {number} [retryListMaxAgeMs] How long an event stays on the list; an older one is dropped, and
- *           that is logged. Default 0: no age limit (the list is bounded by `retryListSize`, and a session it
- *           is about can live for weeks).
+ * @property {number} [retryListMaxAgeMs] How long, from its first failure, an event stays on the list; one
+ *           past it is dropped before the list is tried, and that is logged once per pass. Unset, `0` or
+ *           less: the default, `retryWindowMs` + the token cache's absolute lifetime (`cacheLifetimeMs`) + 60
+ *           seconds, so no tokens the event is about can still be in the cache when it is dropped.
+ * @property {number} [cacheLifetimeMs] The token cache's absolute lifetime, for the default
+ *           `retryListMaxAgeMs`. `AccountManager.revokeOnSignals()` gives the receiver its own unless this is
+ *           set. Default 30 days, which is also used for `0` (no absolute lifetime).
  * @property {number} [failureTrackSize] How many SETs' first failures are remembered for `retryWindowMs`; the
  *           oldest is forgotten, and a forgotten SET that fails again is past its window at once. Default 10000.
  * @property {number} [retryBudget] At most this many events from the retry list are tried per poll or
@@ -196,6 +208,8 @@ export class SSFReceiver {
   #cfg;
   #jwks;
   #handlers = new Map();
+  /** The token cache's absolute lifetime, from useCacheLifetime(); 0: not given. */
+  #cacheLifetime = 0;
   #anyHandlers = new Set();
   #unhandledHandlers = new Set();
   #errorHandlers = new Set();
@@ -243,7 +257,8 @@ export class SSFReceiver {
       maxDeliveryAttempts: 5,
       retryWindowMs: 15 * 60_000,
       retryListSize: 10_000,
-      retryListMaxAgeMs: 0,
+      retryListMaxAgeMs: undefined,
+      cacheLifetimeMs: undefined,
       failureTrackSize: 10_000,
       retryBudget: 100,
       retryBudgetMs: 2000,
@@ -670,9 +685,13 @@ export class SSFReceiver {
     // The iat it is applied with is the earlier of the SET's and the time it first failed here: a SET
     // whose iat is late (a skewed clock) or missing cannot widen what a late re-apply acts on.
     const iat = Math.min(Number.isFinite(events[0]?.iat) ? events[0].iat : Infinity, first / 1000);
-    for (const { evt, handler } of retry) {
-      const item = this.#deferred.get(evt.jti) ?? { event: { ...evt, iat }, handlers: new Set(), addedAt: now };
-      item.handlers.add(handler);
+    for (const { evt, handler, capture } of retry) {
+      // The deadline is stamped when the event is first listed, from its first failure here.
+      const item = this.#deferred.get(evt.jti) ?? { event: { ...evt, iat }, handlers: new Map(), deadline: this.#deadline(first) };
+      // What the handler recorded when the event first went on the list (`capture`) is handed back to it
+      // on every re-apply, as `captured`, and kept from that first time (or from the first re-apply that
+      // reports one, see #retryDeferred).
+      if (!item.handlers.has(handler)) item.handlers.set(handler, capture);
       this.#deferred.delete(evt.jti);
       this.#deferred.set(evt.jti, item);
     }
@@ -698,10 +717,11 @@ export class SSFReceiver {
    */
   async #retryDeferred() {
     const now = this.#cfg.now();
-    if (this.#cfg.retryListMaxAgeMs > 0) {
+    {
+      // Before anything is tried: an event past its deadline is dropped, not applied.
       let expired = 0;
       for (const [id, item] of [...this.#deferred]) {
-        if (now - item.addedAt >= this.#cfg.retryListMaxAgeMs) {
+        if (now >= item.deadline) {
           this.#deferred.delete(id);
           expired += 1;
         }
@@ -728,19 +748,45 @@ export class SSFReceiver {
       const item = this.#deferred.get(id);
       if (!item) continue;
       tried += 1;
-      for (const h of [...item.handlers]) {
+      for (const [h, captured] of [...item.handlers]) {
         try {
           // `deferred`: applied late, so a handler acts only on what existed at the SET's `iat`.
-          await h({ ...item.event, deferred: true });
+          await h({ ...item.event, deferred: true, ...(captured !== undefined ? { captured } : {}) });
           item.handlers.delete(h);
-        } catch {
+        } catch (err) {
           // Still cannot be applied: kept for the next poll or receiveSet(). Logged once, when deferred.
+          // A handler that had no capture when the event went on the list (it could not read what it
+          // records) gets the first one it reports, and keeps it from then on.
+          if (captured === undefined && err?.capture !== undefined) item.handlers.set(h, err.capture);
         }
       }
       this.#deferred.delete(id);
       if (item.handlers.size) this.#deferred.set(id, item);
     }
     this.#budgetLogged = false;
+  }
+
+  /**
+   * When an event that first failed at `first` leaves the retry list unapplied: `retryListMaxAgeMs` after
+   * it when the application set one above 0, otherwise `retryWindowMs` + the token cache's absolute
+   * lifetime (30 days when it has none) + 60 seconds.
+   * @param {number} first
+   * @returns {number}
+   */
+  #deadline(first) {
+    const set = this.#cfg.retryListMaxAgeMs;
+    if (Number.isFinite(set) && /** @type {number} */ (set) > 0) return first + /** @type {number} */ (set);
+    const lifetime = this.#cacheLifetime || this.#cfg.cacheLifetimeMs || DEFAULT_CACHE_LIFETIME_MS;
+    return first + this.#cfg.retryWindowMs + lifetime + DEADLINE_MARGIN_MS;
+  }
+
+  /**
+   * The token cache's absolute lifetime, for the default `retryListMaxAgeMs`; `AccountManager` calls this
+   * from `revokeOnSignals()`. An application's `cacheLifetimeMs` wins.
+   * @param {number|undefined} ms  `0` or undefined: none (30 days is used).
+   */
+  useCacheLifetime(ms) {
+    if (this.#cfg.cacheLifetimeMs === undefined && Number.isFinite(ms)) this.#cacheLifetime = /** @type {number} */ (ms);
   }
 
   /** How many events are waiting to be applied again after being refused (see `retryWindowMs`). */
@@ -1121,7 +1167,7 @@ export class SSFReceiver {
         if (err?.retryable) {
           // Not logged here: a SET is redelivered many times in its window, and is logged once if deferred.
           ok = 'retry';
-          retry.push({ evt, handler: h });
+          retry.push({ evt, handler: h, capture: err.capture });
           continue;
         }
         if (ok === true) ok = false;

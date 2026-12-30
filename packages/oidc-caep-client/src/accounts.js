@@ -3,7 +3,14 @@ import { subjectMatches } from './caep/subjects.js';
 import { OAuthError, OIDCClientError } from './errors.js';
 import { asSealedStore, IndexedDBTokenStore, MemoryTokenStore, WebStorageTokenStore } from './stores.js';
 import { TokenManager } from './token-manager.js';
-import { base64url, digest, Emitter, withLock } from './util.js';
+import { base64url, digest, Emitter, randomToken, withLock } from './util.js';
+
+/**
+ * The member of a STORED account record that holds its sign-in id: opaque, new on every sign-in, so a
+ * change that started before a sign-in leaves the account to it (#signedInSince). Internal: it is kept in
+ * the sealed shared list, and #view() leaves it out of every Account this class hands out.
+ */
+const SIGN_IN_ID = '_signInId';
 
 /** ID token claims an account record keeps, for display and for naming the account to the OP. No tokens. */
 const PROFILE_CLAIMS = ['iss', 'sub', 'sid', 'name', 'given_name', 'family_name', 'preferred_username', 'email',
@@ -56,7 +63,8 @@ export const SIGNAL_REVOCATIONS = Object.freeze({
  * @property {string} [preferred_username]
  * @property {'signed-in'|'tokens-missing'|'signed-out'|'ended'} status
  *           `signed-in`: its tokens are in the cache. `tokens-missing`: not signed out, but its cached tokens
- *           could not be used (e.g. expired with no refresh token); `resume()` asks the OP for new ones
+ *           could not be used (e.g. expired with no refresh token), or, in one tab only, this tab cannot open
+ *           them (a key it does not hold, or a key provider that fails); `resume()` asks the OP for new ones
  *           without a screen while its session there lasts. `ended`: ended by the OP, a security event or a
  *           refused refresh; see `endedReason`.
  * @property {string} [endedReason]
@@ -141,6 +149,13 @@ export class AccountManager extends Emitter {
   #accounts = new Map();
   #active;
   #activating;
+  /**
+   * Signed-in accounts whose tokens this tab could not open when it activated them (a key it does not
+   * hold, or a key provider that failed). Shown here as `tokens-missing`; the shared list and the tokens
+   * are left as they are, for the tabs that can open them.
+   * @type {Set<string>}
+   */
+  #unopened = new Set();
   /** The change to the shared list this tab is making, if any (see #load). */
   #mutating;
   #channel;
@@ -171,7 +186,7 @@ export class AccountManager extends Emitter {
     this.#storeKey = storeKey;
     if (!Number.isFinite(retryClockSkewMs) || retryClockSkewMs < 0) throw new TypeError('retryClockSkewMs must be 0 or more');
     this.#opts = {
-      maxAccounts, rememberSignedOutDays, refreshSkewSec, onActivate, onDeactivate, onLeave, retryClockSkewMs,
+      maxAccounts, rememberSignedOutDays, refreshSkewSec, onActivate, onDeactivate, onLeave, retryClockSkewMs, absoluteLifetime,
       loginHint: loginHint ?? ((a) => a.preferred_username ?? a.email),
     };
     this.#tokens = new TokenManager(client, { store: this.#store, refreshSkewSec, idleTimeout, absoluteLifetime });
@@ -180,7 +195,7 @@ export class AccountManager extends Emitter {
     this.#tokens.on('lifetime', (key) => { this.#tokensGone(key).catch(() => {}); });
     if (broadcast && typeof BroadcastChannel !== 'undefined') {
       this.#channel = new BroadcastChannel(`oidc-caep-client:${storeKey}`);
-      this.#channel.onmessage = () => { this.#onRemoteChange().catch(() => {}); };
+      this.#channel.onmessage = (msg) => { this.#onRemoteChange(msg?.data?.key).catch(() => {}); };
       this.#channel.unref?.();
     }
   }
@@ -210,13 +225,24 @@ export class AccountManager extends Emitter {
 
   /** @returns {Account[]} Every account in this browser, in the order added. */
   list() {
-    return [...this.#accounts.values()].sort((a, b) => a.addedAt - b.addedAt).map((a) => ({ ...a }));
+    return [...this.#accounts.values()].sort((a, b) => a.addedAt - b.addedAt).map((a) => this.#view(a));
   }
 
   /** @param {string} key @returns {Account|undefined} */
   get(key) {
     const a = this.#accounts.get(key);
-    return a && { ...a };
+    return a && this.#view(a);
+  }
+
+  /**
+   * A copy of the account as this tab sees it: one whose tokens it could not open needs a sign-in here.
+   * The stored record's internal member (SIGN_IN_ID) is left out.
+   * @param {any} a
+   * @returns {Account}
+   */
+  #view(a) {
+    const { [SIGN_IN_ID]: _internal, ...rest } = a;
+    return a.status === 'signed-in' && this.#unopened.has(a.key) ? { ...rest, status: 'tokens-missing' } : rest;
   }
 
   /** @returns {Account|undefined} This tab's active account (whatever its status). */
@@ -271,7 +297,7 @@ export class AccountManager extends Emitter {
     if (!key || (key !== this.#active && key !== this.#activating)) {
       throw new OIDCClientError('Only the active account\'s tokens can be used; activate the account first', { code: 'not_active' });
     }
-    if (this.#accounts.get(key)?.status !== 'signed-in') {
+    if (this.#accounts.get(key)?.status !== 'signed-in' || this.#unopened.has(key)) {
       throw new OIDCClientError('The active account is not signed in', { code: 'no_tokens' });
     }
     return this.#tokens.getTokenSet(key, opts);
@@ -334,9 +360,13 @@ export class AccountManager extends Emitter {
 
   async #accountRequest(key, intent, opts) {
     const a = this.#mustGet(key);
-    const cached = await this.#tokens.get(key);
+    // Only a hint: tokens this tab cannot open (see #activate) do not stop the request.
+    const cached = await this.#tokens.get(key).catch((err) => {
+      if (err?.code !== 'cache_key_unavailable') throw err;
+      return undefined;
+    });
     return this.#client.createAuthorizationRequest({
-      loginHint: this.#opts.loginHint(a),
+      loginHint: this.#opts.loginHint(this.#view(a)),
       idTokenHint: cached?.id_token,
       ...opts,
       expectedSub: a.sub,
@@ -377,11 +407,12 @@ export class AccountManager extends Emitter {
         this.#accounts.set(key, account);
       }
       for (const c of PROFILE_CLAIMS) delete account[c];
-      Object.assign(account, pick(claims, PROFILE_CLAIMS), { status: 'signed-in', lastUsedAt: Date.now() });
+      Object.assign(account, pick(claims, PROFILE_CLAIMS), { status: 'signed-in', lastUsedAt: Date.now(), [SIGN_IN_ID]: randomToken(12) });
       delete account.endedReason;
       delete account.changedAt;
       await this.#tokens.set(key, tokenSet, { schedule: false });
-    });
+    }, key);
+    this.#unopened.delete(key);
     this.emit(added ? 'added' : 'updated', this.get(key));
     await this.#activate(key);
     return { account: this.get(key), tokenSet, intent: context?.intent ?? 'sign-in', added };
@@ -418,13 +449,27 @@ export class AccountManager extends Emitter {
     if (previous && previous !== key) await this.#deactivate();
     this.#mustGet(key);
     if (this.#accounts.get(key).status === 'signed-in') {
-      let ts = await this.#tokens.get(key);
-      if (ts?.isExpired(this.#opts.refreshSkewSec)) {
-        ts = ts.refresh_token ? await this.#tokens.refresh(key) : undefined;
+      // Strict: tokens this tab cannot open (a key it does not hold, or a key provider that failed) are
+      // not absent. The account needs a sign-in in this tab, and the tokens stay for the tabs that can
+      // open them. Only tokens that are absent, or broken (they fail authentication under a key this tab
+      // holds, and the store deletes them as it reads), make the account `tokens-missing` for every tab.
+      let ts;
+      let unopened = false;
+      try {
+        ts = await this.#tokens.get(key, { strict: true });
+        this.#unopened.delete(key);
+        if (ts?.isExpired(this.#opts.refreshSkewSec)) {
+          ts = ts.refresh_token ? await this.#tokens.refresh(key) : undefined;
+        }
+      } catch (err) {
+        if (err?.code !== 'cache_key_unavailable') throw err;
+        unopened = true;
       }
-      if (!ts) {
+      if (unopened) {
+        this.#unopened.add(key);
+      } else if (!ts) {
         await this.#tokens.delete(key).catch(() => {});
-        await this.#mutate(() => this.#setStatus(key, 'tokens-missing'));
+        await this.#mutate(() => this.#setStatus(key, 'tokens-missing'), key);
       } else if (this.#opts.onActivate) {
         this.#activating = key;
         try {
@@ -437,7 +482,7 @@ export class AccountManager extends Emitter {
     }
     this.#active = key;
     await this.#tabStore.setAsync(this.#tabKey(), key);
-    if (this.#accounts.get(key)?.status === 'signed-in') {
+    if (this.#accounts.get(key)?.status === 'signed-in' && !this.#unopened.has(key)) {
       await this.#mutate(() => { const a = this.#accounts.get(key); if (a) a.lastUsedAt = Date.now(); });
       await this.#tokens.schedule(key);
     }
@@ -515,12 +560,16 @@ export class AccountManager extends Emitter {
     return this.#end(key, reason);
   }
 
-  /** `strict`: a failure to delete the tokens is thrown, and the account is left as it was. */
-  async #end(key, reason, { strict = false } = {}) {
+  /**
+   * `strict`: a failure to delete the tokens is thrown, and the account is left as it was. `tokensGone`:
+   * the tokens were removed already (see #leave).
+   */
+  async #end(key, reason, { strict = false, tokensGone = false, seen = undefined } = {}) {
     await this.#load();
     const a = this.#accounts.get(key);
-    if (!a || (a.status !== 'signed-in' && a.status !== 'tokens-missing')) return a && { ...a };
-    const { account } = await this.#leave(key, 'ended', { revoke: false, reason, strict });
+    if (!a || (a.status !== 'signed-in' && a.status !== 'tokens-missing')) return a && this.#view(a);
+    const { account, signedInSince } = await this.#leave(key, 'ended', { revoke: false, reason, strict, tokensGone, seen });
+    if (signedInSince) return this.get(key);
     // During its onActivate the account is not active yet; #activate sees the status when the hook returns.
     if (this.#activating !== key) await this.#afterLeaving(key);
     this.emit('ended', account, reason);
@@ -539,7 +588,7 @@ export class AccountManager extends Emitter {
       const a = this.#mustGet(key);
       if (a.status === 'signed-in') throw new OIDCClientError('Sign the account out before forgetting it', { code: 'account_signed_in' });
       this.#accounts.delete(key);
-      removed = a;
+      removed = this.#view(a);
     });
     await this.#tokens.delete(key).catch(() => {});
     if (this.#active === key) {
@@ -561,12 +610,14 @@ export class AccountManager extends Emitter {
    * deleted (`tokens`), through the shared store, so every tab sees it. Runs beside the receiver's other
    * handlers. Nothing happens for an event the transmitter was not asked for: request the RISC types in
    * the receiver's `eventsRequested` to get them. `new SSFReceiver({ accounts, endOn })` calls this.
-   * @param {{ onEvent: (type: string, handler: (evt: any) => unknown) => unknown }} receiver
+   * @param {{ onEvent: (type: string, handler: (evt: any) => unknown) => unknown, useCacheLifetime?: (ms: number) => void }} receiver
    * @param {{ events?: Record<string, 'end'|'tokens'>, endOn?: string[] }} [opts]  `endOn`: event type
    *        URIs that end the account instead of only dropping its tokens (e.g. `CAEP.CREDENTIAL_CHANGE`).
    * @returns {typeof receiver}
    */
   revokeOnSignals(receiver, { events = SIGNAL_REVOCATIONS, endOn = [] } = {}) {
+    // The receiver's default retry-list deadline counts this cache's absolute lifetime.
+    receiver.useCacheLifetime?.(this.#opts.absoluteLifetime ?? 30 * 86_400_000);
     const actions = { ...events };
     for (const type of endOn) actions[type] = 'end';
     for (const [type, action] of Object.entries(actions)) {
@@ -589,49 +640,124 @@ export class AccountManager extends Emitter {
       // ('ended' or 'updated') as it goes, and the first failure is thrown once, at the end. A redelivery
       // then finds the accounts already ended unchanged, and announces only the rest.
       let failure;
+      // The capture: the accounts whose tokens this tab cannot open, by key, with the generation of their
+      // entry. It is taken from a list that was read, so it is handed on even when empty; when the list
+      // could not be read (#load threw) there is none, and the receiver keeps the event until a delivery
+      // or a retry can read it. `complete` is false when an entry's generation could not be read.
+      const state = { capture: {}, complete: true };
+      // The sign-in each account was at when the event was read (see #signedInSince).
+      const signIns = new Map([...this.#accounts.values()].map((x) => [x.key, x[SIGN_IN_ID]]));
       for (const a of this.list().filter((x) => subjectMatches(signalSubject(evt), this.identity(x.key)))) {
         try {
-          // Applied late, from the receiver's retry list: a sign-in after the SET was issued is not what
-          // it is about, so tokens created after its iat (plus retryClockSkewMs) are left alone.
-          if (evt?.deferred && Number.isFinite(evt.iat)) {
-            const entry = await this.#store.getEntry(a.key, { strict: true });
-            // iat is in whole seconds: compare createdAt at the same precision, so the second of the iat counts.
-            if (entry && Math.floor(entry.createdAt / 1000) * 1000 > evt.iat * 1000 + this.#opts.retryClockSkewMs) continue;
-          }
-          if (action === 'end') await this.#end(a.key, `The identity provider reported ${evt.name ?? 'a security event'}.`, { strict: true });
-          else await this.#tokensGone(a.key, { remove: true, strict: true });
+          const may = await this.#mayApply(a.key, evt, state);
+          if (!may) continue;
+          // 'removed': #mayApply has removed the tokens itself, by compare-and-set; what is in the slot now
+          // is a newer sign-in, which is neither read nor removed.
+          const tokensGone = may === 'removed';
+          // `seen`: the sign-in the event was read against. When another has happened since (it may have
+          // signed out again already), the account is left as that one made it.
+          const seen = { signInId: signIns.get(a.key) };
+          if (action === 'end') await this.#end(a.key, `The identity provider reported ${evt.name ?? 'a security event'}.`, { strict: true, tokensGone, seen });
+          else await this.#tokensGone(a.key, { remove: !tokensGone, strict: true, removed: tokensGone, seen });
         } catch (err) {
           failure ??= err;
         }
       }
-      if (failure) throw failure;
+      if (failure) {
+        if (state.complete) failure.capture = state.capture;
+        throw failure;
+      }
     } catch (err) {
       const e = new OIDCClientError('The token cache could not be changed for a security event; it is left for redelivery',
         { code: err?.code === 'cache_key_unavailable' ? 'cache_key_unavailable' : 'cache_unavailable', cause: err });
       /** @type {any} */ (e).retryable = true;
+      if (err?.capture !== undefined) /** @type {any} */ (e).capture = err.capture;
       throw e;
     }
+  }
+
+  /**
+   * Whether an event may act on one account's tokens.
+   *
+   * Readable tokens: yes, except that an event applied late, from the receiver's retry list, leaves
+   * tokens created after its iat (plus retryClockSkewMs) alone.
+   *
+   * Tokens this tab cannot open (under a key it does not hold, or a key provider that failed): on time,
+   * they are NOT removed; their generation is recorded in the capture and the failure thrown, so the SET
+   * is delivered again. Applied late, the receiver hands back the capture (`evt.captured`):
+   * - an entry it recorded, under a key this tab does not hold, is removed by compare-and-set only if it
+   *   still carries the generation recorded (the same sign-in); under a key provider that fails, the
+   *   event stays pending;
+   * - an entry it did not record is a newer sign-in: kept, and not a failure.
+   * Applied late with no capture (the list could not be read when it first failed), this listing is the
+   * capture: what cannot be opened is recorded and the failure thrown, as on time.
+   */
+  async #mayApply(key, evt, state) {
+    let entry;
+    try {
+      entry = await this.#store.getEntry(key, { strict: true });
+    } catch (err) {
+      if (err?.code !== 'cache_key_unavailable') throw err;
+      const captured = evt?.deferred ? evt.captured : undefined;
+      let version;
+      try {
+        version = await this.#store.versionOf(key);
+      } catch (e) {
+        if (!captured) state.complete = false;
+        throw e;
+      }
+      const generation = version?.split('.')[0];
+      if (!captured) {
+        if (generation) state.capture[key] = generation;
+        throw err;
+      }
+      if (!generation || captured[key] !== generation) return false;
+      if (!err.unreadable) throw err;
+      if (!(await this.#store.deleteIf(key, /** @type {string} */ (version)))) throw err;
+      return 'removed';
+    }
+    // iat is in whole seconds: compare createdAt at the same precision, so the second of the iat counts.
+    if (entry && evt?.deferred && Number.isFinite(evt.iat)
+      && Math.floor(entry.createdAt / 1000) * 1000 > evt.iat * 1000 + this.#opts.retryClockSkewMs) return false;
+    return true;
   }
 
   /**
    * The account's tokens are gone (a lifetime passed) or are to go (a claims change): it stays listed as
    * `tokens-missing`, so `resume()` can ask the OP for new ones.
    */
-  async #tokensGone(key, { remove = false, strict = false } = {}) {
+  async #tokensGone(key, { remove = false, strict = false, removed = false, seen = undefined } = {}) {
     if (remove && strict) await this.#tokens.delete(key);
     else if (remove) await this.#tokens.delete(key).catch(() => {});
     let changed = false;
-    await this.#mutate(() => {
+    await this.#mutate(async () => {
+      // `removed`: the caller removed them by compare-and-set; an entry there now is a newer sign-in.
+      if (removed && await this.#signedInSince(key, seen)) return;
       if (this.#accounts.get(key)?.status === 'signed-in') {
         this.#setStatus(key, 'tokens-missing');
         changed = true;
       }
-    });
+    }, key);
     if (changed) {
       if (this.#active === key) this.#tokens.unschedule(key);
       this.emit('updated', this.get(key));
       this.emit('change');
     }
+  }
+
+  /**
+   * Inside #mutate, after the caller removed the account's tokens itself: whether a sign-in has happened
+   * since `seen` was read (a new sign-in id, or tokens back in the slot). It may have signed out already.
+   * An account stored before sign-in ids, or signed in by a version without them, has none: nothing then
+   * shows that it is the same sign-in, so it counts as signed in since, and the account is left alone (its
+   * tokens are gone already; the next activation finds it `tokens-missing`).
+   * @param {string} key
+   * @param {{ signInId?: string }} [seen]
+   */
+  async #signedInSince(key, seen) {
+    const now = this.#accounts.get(key);
+    if (now && (!seen?.signInId || now[SIGN_IN_ID] !== seen.signInId)) return true;
+    return (await this.#store.versionOf(key)) !== undefined;
   }
 
   /** Cancels refresh timers and stops listening to other tabs (call on shutdown). */
@@ -653,21 +779,33 @@ export class AccountManager extends Emitter {
   }
 
   /** Runs onLeave, drops the tokens and records the new status. */
-  async #leave(key, status, { revoke, reason, strict = false }) {
+  /**
+   * `tokensGone`: the caller removed the tokens already, by compare-and-set. Whatever is in the slot now is
+   * a newer sign-in: it is not read (no `onLeave` with it) and not removed, and when it is there under the
+   * list's lock the account is left as that sign-in made it (`signedInSince`).
+   */
+  async #leave(key, status, { revoke, reason, strict = false, tokensGone = false, seen = undefined }) {
     await this.#load();
     const a = this.#mustGet(key);
-    const cached = await this.#tokens.get(key);
+    const cached = tokensGone ? undefined : await this.#tokens.get(key);
     if (cached && this.#opts.onLeave) {
       await Promise.resolve(this.#opts.onLeave(this.get(key), { getTokenSet: (opts) => this.#tokens.getTokenSet(key, opts) })).catch(() => {});
     }
-    if (strict) await this.#tokens.delete(key, { revoke });
+    if (tokensGone) {
+      // Nothing to delete.
+    } else if (strict) await this.#tokens.delete(key, { revoke });
     else await this.#tokens.delete(key, { revoke }).catch(() => {});
-    await this.#mutate(() => {
+    let signedInSince = false;
+    await this.#mutate(async () => {
+      if (tokensGone && await this.#signedInSince(key, seen)) {
+        signedInSince = true;
+        return;
+      }
       this.#setStatus(key, status);
       const x = this.#accounts.get(key);
       if (x && reason !== undefined) x.endedReason = reason;
-    });
-    return { account: this.get(key) ?? { ...a, status }, idToken: cached?.id_token };
+    }, key);
+    return { account: this.get(key) ?? { ...this.#view(a), status }, idToken: cached?.id_token, signedInSince };
   }
 
   /** When the account that left was this tab's active one, the most recently added signed-in account takes over. */
@@ -704,7 +842,7 @@ export class AccountManager extends Emitter {
     }
     this.#accounts.delete(droppable[0].key);
     this.#tokens.delete(droppable[0].key).catch(() => {});
-    this.emit('forgotten', droppable[0]);
+    this.emit('forgotten', this.#view(droppable[0]));
   }
 
   async #onRefreshed(key, ts) {
@@ -717,8 +855,14 @@ export class AccountManager extends Emitter {
     this.emit('change');
   }
 
-  /** Another tab changed the list. When this tab's active account has left, its tokens stop being refreshed here. */
-  async #onRemoteChange() {
+  /**
+   * Another tab changed the list. When this tab's active account has left, its tokens stop being refreshed
+   * here. A change to one account (`changed`: a sign-in, a sign-out, its tokens gone) clears what this tab
+   * noted about not being able to open that account's tokens.
+   * @param {string} [changed]
+   */
+  async #onRemoteChange(changed) {
+    if (typeof changed === 'string') this.#unopened.delete(changed);
     await this.#load();
     const key = this.#active;
     if (key && this.#accounts.get(key)?.status !== 'signed-in') this.#tokens.unschedule(key);
@@ -747,8 +891,13 @@ export class AccountManager extends Emitter {
     this.#accounts = new Map((saved?.accounts ?? []).map((a) => [a.key, a]));
   }
 
-  /** Read-modify-write of the shared list, under a lock shared by the tabs; then tells the other tabs. */
-  async #mutate(fn) {
+  /**
+   * Read-modify-write of the shared list, under a lock shared by the tabs; then tells the other tabs, with
+   * `key` when the change is to that one account.
+   * @param {() => unknown} fn
+   * @param {string} [key]
+   */
+  async #mutate(fn, key) {
     while (this.#mutating) await this.#mutating.catch(() => {});
     const run = withLock(`oidc-caep-client:${this.#storeKey}`, async () => {
       await this.#read();
@@ -761,7 +910,7 @@ export class AccountManager extends Emitter {
     } finally {
       if (this.#mutating === run) this.#mutating = undefined;
     }
-    this.#channel?.postMessage({ type: 'change' });
+    this.#channel?.postMessage(key === undefined ? { type: 'change' } : { type: 'change', key });
   }
 }
 

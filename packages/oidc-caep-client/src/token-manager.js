@@ -67,7 +67,9 @@ export class TokenManager extends Emitter {
    */
   async set(key, tokenSet, { schedule = true } = {}) {
     const ts = TokenSet.from(tokenSet);
-    await this.#store.setAsync(key, ts.toStorable());
+    // A sign-in: a new generation, so a security event recorded against the previous sign-in's entry
+    // (see AccountManager) can tell this one apart without decrypting it.
+    await this.#store.setAsync(key, ts.toStorable(), { newGeneration: true });
     if (schedule) this.#wanted.add(key);
     else this.unschedule(key);
     this.#schedule(key, ts);
@@ -97,10 +99,12 @@ export class TokenManager extends Emitter {
 
   /**
    * @param {string} key
+   * @param {{ strict?: boolean }} [opts] `strict`: an entry under a key this process does not hold is
+   *           thrown as `cache_key_unavailable` (with `unreadable`), not answered as no entry.
    * @returns {Promise<TokenSet|undefined>} Cached tokens (possibly expired) for key.
    */
-  async get(key) {
-    const entry = await this.#entry(key, { touch: true });
+  async get(key, { strict = false } = {}) {
+    const entry = await this.#entry(key, { touch: true, strict });
     return entry ? TokenSet.from(entry.value) : undefined;
   }
 
@@ -109,11 +113,11 @@ export class TokenManager extends Emitter {
    * written it since it was read) and is no entry. With `touch`, `lastUsedAt` is written back when it is
    * more than a minute old, by compare-and-set, and a lost race is simply skipped.
    * @param {string} key
-   * @param {{ touch?: boolean }} [opts]
+   * @param {{ touch?: boolean, strict?: boolean }} [opts]
    * @returns {Promise<import('./stores.js').CacheEntry|undefined>}
    */
-  async #entry(key, { touch = false } = {}) {
-    const entry = await this.#store.getEntry(key);
+  async #entry(key, { touch = false, strict = false } = {}) {
+    const entry = await this.#store.getEntry(key, { strict });
     if (!entry) return undefined;
     const now = Date.now();
     const { idleTimeout, absoluteLifetime } = this.#opts;
