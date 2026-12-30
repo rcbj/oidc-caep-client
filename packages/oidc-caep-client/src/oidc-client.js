@@ -201,23 +201,33 @@ export class OIDCClient extends Emitter {
       // A confidential registration is not what was asked for, and this client would ignore the secret.
       throw new ValidationError('The OP registered a confidential client (it issued a client_secret); only public clients are supported', { code: 'registration_mismatch', response: registration });
     }
+    let registeredProfiles = request.authorization_grant_profiles_supported;
+    if (Object.hasOwn(registration, 'authorization_grant_profiles_supported')) {
+      try {
+        registeredProfiles = readAuthorizationGrantProfiles({
+          authorization_grant_profiles_supported: registration.authorization_grant_profiles_supported,
+        });
+      } catch (e) {
+        throw new ValidationError(`The OP registered an unusable authorization_grant_profiles_supported: ${e.message}`, { code: 'registration_mismatch', response: registration });
+      }
+    }
     const client = await OIDCClient.fromMetadata(providerMetadata, {
       redirectUri: registration.redirect_uris?.[0] ?? request.redirect_uris[0],
       postLogoutRedirectUri: registration.post_logout_redirect_uris?.[0] ?? request.post_logout_redirect_uris?.[0],
       ...config,
       clientId: registration.client_id,
       idTokenSignedResponseAlg: registration.id_token_signed_response_alg ?? request.id_token_signed_response_alg ?? 'RS256',
-      // What was registered, which is the config's list when both named it (they agree, above).
-      ...(request.authorization_grant_profiles_supported
-        ? { authorizationGrantProfilesSupported: request.authorization_grant_profiles_supported }
-        : {}),
+      // What was registered: the server's list when its response names one (it may narrow what was asked),
+      // otherwise the request's, which is the config's list when both named it (they agree, above).
+      ...(registeredProfiles ? { authorizationGrantProfilesSupported: registeredProfiles } : {}),
     });
     return { client, registration };
   }
 
   /**
    * A Client ID Metadata Document for this public client (draft-ietf-oauth-client-id-metadata-document-03).
-   * `token_endpoint_auth_method` is always `none`: `fields` may repeat it but not change it. The configured
+   * `token_endpoint_auth_method` is always `none`, and `token_endpoint_auth_methods_supported` (which §5
+   * recommends) always `[none]`: `fields` may repeat them but not change them. The configured
    * `clientId` must be the https URL the document is published at (§3, §4), and `fields` may repeat
    * `client_id` but not change it. `authorization_grant_profiles_supported` is included only when this
    * configuration or `fields` sets the list.
@@ -234,6 +244,12 @@ export class OIDCClient extends Emitter {
     if (fields && Object.hasOwn(fields, 'token_endpoint_auth_method') && fields.token_endpoint_auth_method !== 'none') {
       throw new ValidationError('token_endpoint_auth_method in this Client ID Metadata Document must be none: this is a public client');
     }
+    if (fields && Object.hasOwn(fields, 'token_endpoint_auth_methods_supported')) {
+      const listed = fields.token_endpoint_auth_methods_supported;
+      if (!Array.isArray(listed) || listed.length !== 1 || listed[0] !== 'none') {
+        throw new ValidationError('token_endpoint_auth_methods_supported in this Client ID Metadata Document must be [none]: this is a public client');
+      }
+    }
     const scope = this.#config.scope;
     return buildClientIdMetadataDocument({
       client_id: clientId,
@@ -242,6 +258,7 @@ export class OIDCClient extends Emitter {
       ...(scope ? { scope } : {}),
       ...fields,
       token_endpoint_auth_method: 'none',
+      token_endpoint_auth_methods_supported: ['none'],
     }, {
       authorizationGrantProfilesSupported: this.#config.authorizationGrantProfilesSupported,
     });

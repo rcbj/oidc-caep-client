@@ -70,8 +70,15 @@ describe('authorization grant profiles', () => {
     assert.throws(() => clientIdMetadataDocument({ ...DOC, client_secret_expires_at: 0 }), refused(/client secret/));
   });
 
-  it('requires token_endpoint_auth_method on a document, because an absent method means none', () => {
-    assert.throws(() => clientIdMetadataDocument({ client_id: DOCUMENT_URL }), refused(/must name token_endpoint_auth_method/));
+  it('accepts a document with either authentication member, or with neither (a public client)', () => {
+    const neither = clientIdMetadataDocument({ client_id: DOCUMENT_URL });
+    assert.equal(Object.hasOwn(neither, 'token_endpoint_auth_method'), false);
+    assert.equal(Object.hasOwn(neither, 'token_endpoint_auth_methods_supported'), false);
+    const listOnly = clientIdMetadataDocument({ client_id: DOCUMENT_URL, token_endpoint_auth_methods_supported: ['none'] });
+    assert.deepEqual(listOnly.token_endpoint_auth_methods_supported, ['none']);
+    assert.equal(Object.hasOwn(listOnly, 'token_endpoint_auth_method'), false);
+    assert.equal(clientIdMetadataDocument({ client_id: DOCUMENT_URL, token_endpoint_auth_method: 'none' })
+      .token_endpoint_auth_method, 'none');
     assert.throws(() => clientIdMetadataDocument({ ...DOC, token_endpoint_auth_method: 7 }), refused(/authentication method name/));
   });
 
@@ -94,11 +101,22 @@ describe('authorization grant profiles', () => {
     assert.throws(() => clientIdMetadataDocument({ ...DOC, client_id: 'https://app.example/client.json#x' }), refused(/fragment/));
     assert.throws(() => clientIdMetadataDocument({ ...DOC, client_id: 'https://me:pw@app.example/client.json' }),
       refused(/username or password/));
-    assert.throws(() => clientIdMetadataDocument({ ...DOC, client_id: 'https://app.example/a/../client.json' }),
-      refused(/dot path segment/));
-    for (const dotted of ['https://app.example/a/%2E%2e/client.json', 'https://app.example/a\\..\\client.json',
-      'https://app.example/./client.json']) {
-      assert.throws(() => clientIdMetadataDocument({ ...DOC, client_id: dotted }), refused(/dot path segment/));
+    const canonical = /is not written as the URL parser writes it/;
+    for (const changed of [
+      'https://app.example/a/../client.json', 'https://app.example/a/%2E%2e/client.json',
+      'https://app.example/a\\..\\client.json', 'https://app.example/./client.json',
+      'https://app.example/a/.\t./client.json', 'https://app.example/a/.\n./client.json',
+      'https://app.example/a/.\r./client.json', ' https://app.example/client.json',
+      'https://app.example/client.json ', 'HTTPS://app.example/client.json', 'https://App.example/client.json',
+      'https://bücher.example/client.json',
+    ]) {
+      assert.throws(() => clientIdMetadataDocument({ ...DOC, client_id: changed }), refused(canonical), JSON.stringify(changed));
+    }
+    for (const bare of ['https://app.example', 'https://app.example/', 'https://app.example:443/']) {
+      assert.throws(() => clientIdMetadataDocument({ ...DOC, client_id: bare }), refused(/no path other than \//));
+    }
+    for (const accepted of ['https://app.example:443/c', 'https://app.example:8443/c', 'https://xn--bcher-kva.example/c']) {
+      assert.equal(clientIdMetadataDocument({ ...DOC, client_id: accepted }).client_id, accepted);
     }
     const longQuery = `https://app.example/client.json${'?'.repeat(100000)}`;
     assert.equal(clientIdMetadataDocument({ ...DOC, client_id: longQuery }).client_id, longQuery);
@@ -130,6 +148,7 @@ describe('authorization grant profiles', () => {
     assert.deepEqual(document.post_logout_redirect_uris, ['https://app.example/']);
     assert.equal(document.scope, 'openid');
     assert.equal(document.token_endpoint_auth_method, 'none');
+    assert.deepEqual(document.token_endpoint_auth_methods_supported, ['none']);
     assert.deepEqual(document.authorization_grant_profiles_supported, [PROFILE]);
     const replaced = client.clientIdMetadataDocument({ authorization_grant_profiles_supported: ['urn:example:other'] });
     assert.deepEqual(replaced.authorization_grant_profiles_supported, ['urn:example:other']);
@@ -145,9 +164,19 @@ describe('authorization grant profiles', () => {
     for (const method of ['private_key_jwt', ...SECRET_METHODS]) {
       assert.throws(() => client.clientIdMetadataDocument({ token_endpoint_auth_method: method }), refused(/must be none/));
     }
-    assert.throws(() => client.clientIdMetadataDocument({ token_endpoint_auth_methods_supported: ['client_secret_post'] }),
-      refused(/token_endpoint_auth_methods_supported client_secret_post/));
-    const same = client.clientIdMetadataDocument({ client_id: DOCUMENT_URL, token_endpoint_auth_method: 'none' });
+    for (const listed of [['private_key_jwt', 'none'], ['private_key_jwt'], ['client_secret_post'], [], 'none']) {
+      assert.throws(() => client.clientIdMetadataDocument({ token_endpoint_auth_methods_supported: listed }),
+        refused(/must be \[none\]/));
+    }
+    assert.throws(() => client.clientIdMetadataDocument({ client_id: `${DOCUMENT_URL} ` }), refused(/configured clientId/));
+    const bare = new OIDCClient({ issuer: 'https://idp.example', clientId: 'https://app.example/' });
+    assert.throws(() => bare.clientIdMetadataDocument(), refused(/no path other than \//));
+    const same = client.clientIdMetadataDocument({
+      client_id: DOCUMENT_URL,
+      token_endpoint_auth_method: 'none',
+      token_endpoint_auth_methods_supported: ['none'],
+    });
     assert.equal(same.token_endpoint_auth_method, 'none');
+    assert.deepEqual(same.token_endpoint_auth_methods_supported, ['none']);
   });
 });

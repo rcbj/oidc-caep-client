@@ -940,6 +940,24 @@ describe('dynamic client registration', () => {
     assert.deepEqual(client.config.authorizationGrantProfilesSupported, [profile]);
   });
 
+  it('stores the profiles list the server registered when its response names one', async () => {
+    const profile = 'urn:ietf:params:oauth:grant-profile:id-jag';
+    const grants = ['authorization_code', 'urn:ietf:params:oauth:grant-type:token-exchange', 'urn:ietf:params:oauth:grant-type:jwt-bearer'];
+    op = await createStubProvider({ registrationOverride: { authorization_grant_profiles_supported: ['urn:example:narrowed'] } });
+    const { client } = await OIDCClient.register(op.metadata, {
+      ...request(),
+      grant_types: grants,
+      authorization_grant_profiles_supported: [profile, 'urn:example:narrowed'],
+    }, { fetch: op.fetch });
+    assert.deepEqual(op.state.registrations[0].body.authorization_grant_profiles_supported, [profile, 'urn:example:narrowed']);
+    assert.deepEqual(client.config.authorizationGrantProfilesSupported, ['urn:example:narrowed']);
+    op = await createStubProvider({ registrationOverride: { authorization_grant_profiles_supported: [] } });
+    await assert.rejects(
+      OIDCClient.register(op.metadata, { ...request(), grant_types: grants, authorization_grant_profiles_supported: [profile] }, { fetch: op.fetch }),
+      (e) => e.code === 'registration_mismatch' && /authorization_grant_profiles_supported/.test(e.message),
+    );
+  });
+
   it('refuses a confidential registration or a substituted alg', async () => {
     op = await createStubProvider({ registrationOverride: { client_secret: 'oops' } });
     await assert.rejects(OIDCClient.register(op.metadata, request(), { fetch: op.fetch }), /confidential/);
