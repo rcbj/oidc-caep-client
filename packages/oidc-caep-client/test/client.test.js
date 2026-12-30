@@ -2936,6 +2936,31 @@ describe('token cache with a provider: lifetimes, refresh races, signals, DPoP m
         assert.ok(!ended.includes('dave'), 'and no ended event fires for it');
       });
 
+      it('an Account handed out carries no member that develop\'s did not, in list(), get(), events and JSON', async () => {
+        const MEMBERS = new Set(['key', 'addedAt', 'lastUsedAt', 'status', 'changedAt', 'endedReason',
+          'iss', 'sub', 'sid', 'name', 'given_name', 'family_name', 'preferred_username', 'email',
+          'email_verified', 'phone_number', 'phone_number_verified', 'picture', 'acr', 'amr', 'auth_time']);
+        const m = await tab(await newClient(), new MemoryTokenStore());
+        const seen = [];
+        for (const name of ['added', 'updated', 'activated', 'signed-out', 'ended', 'forgotten']) {
+          m.on(name, (...args) => { for (const x of args) if (x && typeof x === 'object' && 'key' in x) seen.push(x); });
+        }
+        const erin = await add(m, 'erin');
+        const dave = await add(m, 'dave');
+        await add(m, 'dave'); // a second sign-in of a listed person
+        await m.end(erin.account.key, 'test');
+        await m.signOut(dave.account.key, { endSession: false });
+        await m.forget(dave.account.key);
+        const all = [...m.list(), m.get(erin.account.key), erin.account, dave.account, ...seen];
+        assert.ok(seen.length >= 6);
+        for (const x of all) {
+          for (const k of Object.keys(x)) assert.ok(MEMBERS.has(k), `unexpected member ${k}`);
+          const json = JSON.parse(JSON.stringify(x));
+          for (const k of Object.keys(json)) assert.ok(MEMBERS.has(k), `unexpected member ${k} in JSON`);
+          assert.equal(JSON.stringify(x).includes('signIn'), false);
+        }
+      });
+
       it('a change another tab announces for an account clears what this tab noted about not opening its tokens', async () => {
         const client = await newClient();
         const map = new Map();

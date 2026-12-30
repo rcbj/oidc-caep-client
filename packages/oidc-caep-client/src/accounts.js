@@ -5,6 +5,13 @@ import { asSealedStore, IndexedDBTokenStore, MemoryTokenStore, WebStorageTokenSt
 import { TokenManager } from './token-manager.js';
 import { base64url, digest, Emitter, randomToken, withLock } from './util.js';
 
+/**
+ * The member of a STORED account record that holds its sign-in id: opaque, new on every sign-in, so a
+ * change that started before a sign-in leaves the account to it (#signedInSince). Internal: it is kept in
+ * the sealed shared list, and #view() leaves it out of every Account this class hands out.
+ */
+const SIGN_IN_ID = '_signInId';
+
 /** ID token claims an account record keeps, for display and for naming the account to the OP. No tokens. */
 const PROFILE_CLAIMS = ['iss', 'sub', 'sid', 'name', 'given_name', 'family_name', 'preferred_username', 'email',
   'email_verified', 'phone_number', 'phone_number_verified', 'picture', 'acr', 'amr', 'auth_time'];
@@ -64,8 +71,6 @@ export const SIGNAL_REVOCATIONS = Object.freeze({
  * @property {number} addedAt
  * @property {number} lastUsedAt
  * @property {number} [changedAt]  When the status last left `signed-in`.
- * @property {string} [signInId]  Opaque, new on every sign-in: a change that started before a sign-in
- *           leaves the account to it.
  */
 
 /**
@@ -229,9 +234,15 @@ export class AccountManager extends Emitter {
     return a && this.#view(a);
   }
 
-  /** A copy of the account as this tab sees it: one whose tokens it could not open needs a sign-in here. */
+  /**
+   * A copy of the account as this tab sees it: one whose tokens it could not open needs a sign-in here.
+   * The stored record's internal member (SIGN_IN_ID) is left out.
+   * @param {any} a
+   * @returns {Account}
+   */
   #view(a) {
-    return a.status === 'signed-in' && this.#unopened.has(a.key) ? { ...a, status: 'tokens-missing' } : { ...a };
+    const { [SIGN_IN_ID]: _internal, ...rest } = a;
+    return a.status === 'signed-in' && this.#unopened.has(a.key) ? { ...rest, status: 'tokens-missing' } : rest;
   }
 
   /** @returns {Account|undefined} This tab's active account (whatever its status). */
@@ -355,7 +366,7 @@ export class AccountManager extends Emitter {
       return undefined;
     });
     return this.#client.createAuthorizationRequest({
-      loginHint: this.#opts.loginHint(a),
+      loginHint: this.#opts.loginHint(this.#view(a)),
       idTokenHint: cached?.id_token,
       ...opts,
       expectedSub: a.sub,
@@ -396,7 +407,7 @@ export class AccountManager extends Emitter {
         this.#accounts.set(key, account);
       }
       for (const c of PROFILE_CLAIMS) delete account[c];
-      Object.assign(account, pick(claims, PROFILE_CLAIMS), { status: 'signed-in', lastUsedAt: Date.now(), signInId: randomToken(12) });
+      Object.assign(account, pick(claims, PROFILE_CLAIMS), { status: 'signed-in', lastUsedAt: Date.now(), [SIGN_IN_ID]: randomToken(12) });
       delete account.endedReason;
       delete account.changedAt;
       await this.#tokens.set(key, tokenSet, { schedule: false });
@@ -556,7 +567,7 @@ export class AccountManager extends Emitter {
   async #end(key, reason, { strict = false, tokensGone = false, seen = undefined } = {}) {
     await this.#load();
     const a = this.#accounts.get(key);
-    if (!a || (a.status !== 'signed-in' && a.status !== 'tokens-missing')) return a && { ...a };
+    if (!a || (a.status !== 'signed-in' && a.status !== 'tokens-missing')) return a && this.#view(a);
     const { account, signedInSince } = await this.#leave(key, 'ended', { revoke: false, reason, strict, tokensGone, seen });
     if (signedInSince) return this.get(key);
     // During its onActivate the account is not active yet; #activate sees the status when the hook returns.
@@ -577,7 +588,7 @@ export class AccountManager extends Emitter {
       const a = this.#mustGet(key);
       if (a.status === 'signed-in') throw new OIDCClientError('Sign the account out before forgetting it', { code: 'account_signed_in' });
       this.#accounts.delete(key);
-      removed = a;
+      removed = this.#view(a);
     });
     await this.#tokens.delete(key).catch(() => {});
     if (this.#active === key) {
@@ -634,6 +645,8 @@ export class AccountManager extends Emitter {
       // could not be read (#load threw) there is none, and the receiver keeps the event until a delivery
       // or a retry can read it. `complete` is false when an entry's generation could not be read.
       const state = { capture: {}, complete: true };
+      // The sign-in each account was at when the event was read (see #signedInSince).
+      const signIns = new Map([...this.#accounts.values()].map((x) => [x.key, x[SIGN_IN_ID]]));
       for (const a of this.list().filter((x) => subjectMatches(signalSubject(evt), this.identity(x.key)))) {
         try {
           const may = await this.#mayApply(a.key, evt, state);
@@ -643,7 +656,7 @@ export class AccountManager extends Emitter {
           const tokensGone = may === 'removed';
           // `seen`: the sign-in the event was read against. When another has happened since (it may have
           // signed out again already), the account is left as that one made it.
-          const seen = { signInId: a.signInId };
+          const seen = { signInId: signIns.get(a.key) };
           if (action === 'end') await this.#end(a.key, `The identity provider reported ${evt.name ?? 'a security event'}.`, { strict: true, tokensGone, seen });
           else await this.#tokensGone(a.key, { remove: !tokensGone, strict: true, removed: tokensGone, seen });
         } catch (err) {
@@ -734,13 +747,16 @@ export class AccountManager extends Emitter {
 
   /**
    * Inside #mutate, after the caller removed the account's tokens itself: whether a sign-in has happened
-   * since `seen` was read (a new `signInId`, or tokens back in the slot). It may have signed out already.
+   * since `seen` was read (a new sign-in id, or tokens back in the slot). It may have signed out already.
+   * An account stored before sign-in ids, or signed in by a version without them, has none: nothing then
+   * shows that it is the same sign-in, so it counts as signed in since, and the account is left alone (its
+   * tokens are gone already; the next activation finds it `tokens-missing`).
    * @param {string} key
    * @param {{ signInId?: string }} [seen]
    */
   async #signedInSince(key, seen) {
     const now = this.#accounts.get(key);
-    if (seen && now && now.signInId !== seen.signInId) return true;
+    if (now && (!seen?.signInId || now[SIGN_IN_ID] !== seen.signInId)) return true;
     return (await this.#store.versionOf(key)) !== undefined;
   }
 
@@ -789,7 +805,7 @@ export class AccountManager extends Emitter {
       const x = this.#accounts.get(key);
       if (x && reason !== undefined) x.endedReason = reason;
     }, key);
-    return { account: this.get(key) ?? { ...a, status }, idToken: cached?.id_token, signedInSince };
+    return { account: this.get(key) ?? { ...this.#view(a), status }, idToken: cached?.id_token, signedInSince };
   }
 
   /** When the account that left was this tab's active one, the most recently added signed-in account takes over. */
@@ -826,7 +842,7 @@ export class AccountManager extends Emitter {
     }
     this.#accounts.delete(droppable[0].key);
     this.#tokens.delete(droppable[0].key).catch(() => {});
-    this.emit('forgotten', droppable[0]);
+    this.emit('forgotten', this.#view(droppable[0]));
   }
 
   async #onRefreshed(key, ts) {
