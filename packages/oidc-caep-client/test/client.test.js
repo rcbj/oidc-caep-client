@@ -1402,6 +1402,51 @@ describe('SSF / CAEP receiver (poll)', () => {
       await r.stop();
     });
 
+    it('a SET issued more than retryWindowMs ago is refused at its first failure, and applied later from the list', async () => {
+      let t = Date.now();
+      let ready = false;
+      const applied = [];
+      const r = await receiver({ pollIntervalMs: 60_000, now: () => t });
+      r.onSessionRevoked((e) => {
+        if (!ready) throw notYet();
+        applied.push(e.jti);
+      }).onError(() => {});
+      await r.start();
+      await settle();
+      const s = stream(r);
+      s.queue.set('old', await signSet(s, { iat: Math.floor(Date.now() / 1000) - 3600, sub_id: alice(), events: { [CAEP.SESSION_REVOKED]: {} } }));
+      await r.poll(); // never seen before, and fails: no fresh window for a SET issued an hour ago
+      assert.equal(r.deferredCount, 1, 'listed at once');
+      await r.poll();
+      assert.equal(s.errs?.old?.err, 'invalid_request', 'refused at once');
+      ready = true;
+      t += 1000;
+      await r.poll();
+      assert.equal(r.deferredCount, 0);
+      assert.equal(applied.length, 1, 'applied from the list');
+      await r.stop();
+    });
+
+    it('the default retry budget is 100 entries per call', async () => {
+      let t = 0;
+      let tries = 0;
+      const r = await receiver({ pollIntervalMs: 60_000, now: () => t, retryWindowMs: 0, maxEvents: 200 });
+      r.onSessionRevoked(() => {
+        tries += 1;
+        throw notYet();
+      }).onError(() => {});
+      await r.start();
+      await settle();
+      const s = stream(r);
+      for (let i = 0; i < 150; i++) s.queue.set(`b${i}`, await op.makeSet(s, CAEP.SESSION_REVOKED, {}, alice()));
+      while (s.queue.size && r.deferredCount < 150) await r.poll();
+      assert.equal(r.deferredCount, 150);
+      tries = 0;
+      await r.poll();
+      assert.equal(tries, 100, 'one pass tries exactly 100');
+      await r.stop();
+    });
+
     it('re-applying the retry list keeps to a budget per call, in turn, and says so once', async () => {
       let t = 0;
       const errors = [];

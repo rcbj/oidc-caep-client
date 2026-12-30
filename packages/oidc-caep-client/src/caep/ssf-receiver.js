@@ -131,6 +131,7 @@ const SSF_URL_MEMBERS = ['jwks_uri', 'configuration_endpoint', 'status_endpoint'
  *           see `retryWindowMs`.
  * @property {number} [retryWindowMs] How long, from its first retryable failure, a SET whose handler
  *           could not change the token cache yet is left unacknowledged for the transmitter to send again.
+ *           A SET whose `iat` is more than this long ago is past it at once.
  *           After that it is refused in `setErrs` (from `receiveSet()`: accepted, for the caller to
  *           acknowledge), and the handlers that failed are run again, from a list held in memory, on every
  *           later poll and `receiveSet()` until they succeed. Default 900000 (15 minutes).
@@ -658,7 +659,11 @@ export class SSFReceiver {
         while (this.#pastWindow.size > this.#cfg.failureTrackSize) this.#pastWindow.delete(this.#pastWindow.keys().next().value);
       }
     }
-    if (forgotten === undefined && now - first < this.#cfg.retryWindowMs) return 'wait';
+    // Past the bound too when the SET was issued more than retryWindowMs ago, whether or not this receiver
+    // remembers its first failure: an old SET never gets a fresh window.
+    const iatMs = Number.isFinite(events[0]?.iat) ? events[0].iat * 1000 : undefined;
+    const old = iatMs !== undefined && now - iatMs > this.#cfg.retryWindowMs;
+    if (forgotten === undefined && !old && now - first < this.#cfg.retryWindowMs) return 'wait';
     this.#pastWindow.delete(jti);
     this.#retryingSince.delete(jti);
     this.#attempts.delete(jti);
