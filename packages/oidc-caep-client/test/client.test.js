@@ -1381,7 +1381,7 @@ describe('SSF / CAEP receiver (poll)', () => {
     it('a SET forgotten from the first-failure map is past its window when it fails again', async () => {
       let t = 0;
       const errors = [];
-      const r = await receiver({ pollIntervalMs: 60_000, now: () => t, retryTrackSize: 1 });
+      const r = await receiver({ pollIntervalMs: 60_000, now: () => t, failureTrackSize: 1 });
       r.onSessionRevoked(() => { throw notYet(); }).onError((err) => errors.push(err.code));
       await r.start();
       await settle();

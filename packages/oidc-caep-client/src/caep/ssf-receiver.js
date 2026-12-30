@@ -139,7 +139,7 @@ const SSF_URL_MEMBERS = ['jwks_uri', 'configuration_endpoint', 'status_endpoint'
  * @property {number} [retryListMaxAgeMs] How long an event stays on the list; an older one is dropped, and
  *           that is logged. Default 0: no age limit (the list is bounded by `retryListSize`, and a session it
  *           is about can live for weeks).
- * @property {number} [retryTrackSize] How many SETs' first failures are remembered for `retryWindowMs`; the
+ * @property {number} [failureTrackSize] How many SETs' first failures are remembered for `retryWindowMs`; the
  *           oldest is forgotten, and a forgotten SET that fails again is past its window at once. Default 10000.
  * @property {number} [retryBudget] At most this many events from the retry list are tried per poll or
  *           `receiveSet()`, in turn, so a long list does not hold a poll up. Default 100.
@@ -243,7 +243,7 @@ export class SSFReceiver {
       retryWindowMs: 15 * 60_000,
       retryListSize: 10_000,
       retryListMaxAgeMs: 0,
-      retryTrackSize: 10_000,
+      failureTrackSize: 10_000,
       retryBudget: 100,
       retryBudgetMs: 2000,
       now: () => Date.now(),
@@ -650,12 +650,12 @@ export class SSFReceiver {
     const first = forgotten ?? this.#retryingSince.get(jti) ?? now;
     if (forgotten === undefined && !this.#retryingSince.has(jti)) {
       this.#retryingSince.set(jti, first);
-      while (this.#retryingSince.size > this.#cfg.retryTrackSize) {
+      while (this.#retryingSince.size > this.#cfg.failureTrackSize) {
         // Forgotten, not given a new window: if it fails again it is past its window at once.
         const [oldJti, oldFirst] = this.#retryingSince.entries().next().value;
         this.#retryingSince.delete(oldJti);
         this.#pastWindow.set(oldJti, oldFirst);
-        while (this.#pastWindow.size > this.#cfg.retryTrackSize) this.#pastWindow.delete(this.#pastWindow.keys().next().value);
+        while (this.#pastWindow.size > this.#cfg.failureTrackSize) this.#pastWindow.delete(this.#pastWindow.keys().next().value);
       }
     }
     if (forgotten === undefined && now - first < this.#cfg.retryWindowMs) return 'wait';
