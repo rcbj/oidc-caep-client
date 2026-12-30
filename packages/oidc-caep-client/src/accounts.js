@@ -748,15 +748,18 @@ export class AccountManager extends Emitter {
   /**
    * Inside #mutate, after the caller removed the account's tokens itself: whether a sign-in has happened
    * since `seen` was read (a new sign-in id, or tokens back in the slot). It may have signed out already.
-   * An account stored before sign-in ids, or signed in by a version without them, has none: nothing then
-   * shows that it is the same sign-in, so it counts as signed in since, and the account is left alone (its
-   * tokens are gone already; the next activation finds it `tokens-missing`).
+   * An account stored by a version without sign-in ids (0.2.12) has none, when the event was read and
+   * now: then the slot alone decides, so it is still ended unless tokens are back. When only one side has
+   * an id, a sign-in has happened that this version made or did not make, and the account is left alone
+   * (its tokens are gone already; the next activation finds it `tokens-missing`).
    * @param {string} key
    * @param {{ signInId?: string }} [seen]
    */
   async #signedInSince(key, seen) {
     const now = this.#accounts.get(key);
-    if (now && (!seen?.signInId || now[SIGN_IN_ID] !== seen.signInId)) return true;
+    const before = seen?.signInId;
+    const after = now?.[SIGN_IN_ID];
+    if (now && (before !== undefined || after !== undefined) && after !== before) return true;
     return (await this.#store.versionOf(key)) !== undefined;
   }
 
