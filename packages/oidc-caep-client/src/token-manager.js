@@ -67,7 +67,9 @@ export class TokenManager extends Emitter {
    */
   async set(key, tokenSet, { schedule = true } = {}) {
     const ts = TokenSet.from(tokenSet);
-    await this.#store.setAsync(key, ts.toStorable());
+    // A sign-in: a new generation, so a security event recorded against the previous sign-in's entry
+    // (see AccountManager) can tell this one apart without decrypting it.
+    await this.#store.setAsync(key, ts.toStorable(), { newGeneration: true });
     if (schedule) this.#wanted.add(key);
     else this.unschedule(key);
     this.#schedule(key, ts);

@@ -44,7 +44,7 @@ Every entry a store of this library holds is an envelope:
 - `kid` names the key the entry was written with.
 - The additional authenticated data is the UTF-8 of `iya-token-cache/v1`, the store's namespace, the hashed slot key and the `kid`. Each is prefixed with its length as 4 bytes, big-endian. An entry copied to another slot, another store or another key does not decrypt.
 - The plaintext holds the value with its `version`, `createdAt` and `lastUsedAt`. `version` is also kept outside, so a store can compare-and-set without decrypting. The two must match.
-- `version` is `<generation>.<counter>`. A new entry gets a random 96-bit generation and counter 1, and each write of it raises the counter. A slot that is deleted and written again never comes back to an earlier version, whichever process wrote it. A refresh that read the entry before a sign-out and a new sign-in therefore cannot compare-and-set over the new entry.
+- `version` is `<generation>.<counter>`. A new entry gets a random 96-bit generation and counter 1, and each write of it raises the counter. A sign-in always starts a new generation, even over an entry that is still there; a refresh, a touch and a re-seal under another key keep it. The version is outside the ciphertext, so the generation can be read without the key. A slot that is deleted and written again never comes back to an earlier version, whichever process wrote it. A refresh that read the entry before a sign-out and a new sign-in therefore cannot compare-and-set over the new entry.
 
 An entry whose tag does not authenticate, or that is not an envelope (including a value that is not canonical base64url), is deleted and treated as no session. That covers a tampered or moved entry, and a plaintext record in a slot when a key is configured. The person signs in again. The application never has to handle an error for it.
 
@@ -55,6 +55,8 @@ Two cases keep the entry:
 - **A reader with no key** finds an envelope another process sealed. It is a miss for that reader, and the entry stays.
 
 The account list is read strictly. If it is under a key this process does not hold yet, `AccountManager` throws `cache_key_unavailable` and writes nothing, so the list is never taken for an empty one and overwritten.
+
+An event that names an account whose tokens this tab cannot read (they are under a key it does not hold) does not remove them. The other accounts it names are handled as usual, and the event fails once, so the SET is delivered again, maybe to a tab that holds the key. If it goes on the receiver's retry list, the generation of each such entry is recorded with it. When the event is applied again from the list, such an entry is removed, by compare-and-set, only if it still carries the generation recorded, so it is the same sign-in. A new sign-in since then, or an entry that was not recorded, is kept. Entries written before this version carry a generation too, so they are handled the same way.
 
 ## Which methods encrypt
 

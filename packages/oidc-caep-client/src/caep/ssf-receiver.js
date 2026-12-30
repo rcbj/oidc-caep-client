@@ -42,6 +42,8 @@ const NAMED_HANDLERS = {
  * @property {string|undefined} txn
  * @property {Record<string, any>} set  All validated SET claims.
  * @property {string} raw               The SET as received (compact JWS).
+ * @property {any} [captured]          With `deferred`: what the handler's error carried as `capture` when the
+ *           event first went on the retry list.
  * @property {true} [deferred]          Set when the event is applied again from the retry list (see
  *           `retryWindowMs`): what was created after `iat` is not what the event is about. `iat` is then
  *           the earlier of the SET's `iat` and the time its handlers first failed here.
@@ -670,9 +672,11 @@ export class SSFReceiver {
     // The iat it is applied with is the earlier of the SET's and the time it first failed here: a SET
     // whose iat is late (a skewed clock) or missing cannot widen what a late re-apply acts on.
     const iat = Math.min(Number.isFinite(events[0]?.iat) ? events[0].iat : Infinity, first / 1000);
-    for (const { evt, handler } of retry) {
-      const item = this.#deferred.get(evt.jti) ?? { event: { ...evt, iat }, handlers: new Set(), addedAt: now };
-      item.handlers.add(handler);
+    for (const { evt, handler, capture } of retry) {
+      const item = this.#deferred.get(evt.jti) ?? { event: { ...evt, iat }, handlers: new Map(), addedAt: now };
+      // What the handler recorded when the event first went on the list (`capture`) is handed back to it
+      // on every re-apply, as `captured`, and kept from that first time.
+      if (!item.handlers.has(handler)) item.handlers.set(handler, capture);
       this.#deferred.delete(evt.jti);
       this.#deferred.set(evt.jti, item);
     }
@@ -728,10 +732,10 @@ export class SSFReceiver {
       const item = this.#deferred.get(id);
       if (!item) continue;
       tried += 1;
-      for (const h of [...item.handlers]) {
+      for (const [h, captured] of [...item.handlers]) {
         try {
           // `deferred`: applied late, so a handler acts only on what existed at the SET's `iat`.
-          await h({ ...item.event, deferred: true });
+          await h({ ...item.event, deferred: true, ...(captured !== undefined ? { captured } : {}) });
           item.handlers.delete(h);
         } catch {
           // Still cannot be applied: kept for the next poll or receiveSet(). Logged once, when deferred.
@@ -1121,7 +1125,7 @@ export class SSFReceiver {
         if (err?.retryable) {
           // Not logged here: a SET is redelivered many times in its window, and is logged once if deferred.
           ok = 'retry';
-          retry.push({ evt, handler: h });
+          retry.push({ evt, handler: h, capture: err.capture });
           continue;
         }
         if (ok === true) ok = false;

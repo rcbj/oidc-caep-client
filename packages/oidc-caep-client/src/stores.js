@@ -285,7 +285,11 @@ export class SealedStore {
     const raw = this.#tombstones.has(key) ? undefined : await this.#backend.read(slot);
     const record = await this.#decode(slot, raw);
     if (record === MISS) {
-      if (strict) throw new OIDCClientError('The cache entry is under a key this process does not hold yet', { code: 'cache_key_unavailable' });
+      if (strict) {
+        const err = new OIDCClientError('The cache entry is under a key this process does not hold yet', { code: 'cache_key_unavailable' });
+        /** @type {any} */ (err).unreadable = true;
+        throw err;
+      }
       return undefined;
     }
     if (record === INVALID) {
@@ -316,12 +320,13 @@ export class SealedStore {
   async getAsync(key) { return (await this.getEntry(key))?.value; }
 
   /**
-   * Writes a new value for `key` (a new entry: `createdAt` is now unless given).
+   * Writes a new value for `key` (a new entry: `createdAt` is now unless given). `newGeneration` (a
+   * sign-in) starts a new generation in the version even where the slot holds an entry already.
    * @param {string} key
    * @param {any} value
-   * @param {{ createdAt?: number }} [opts]
+   * @param {{ createdAt?: number, newGeneration?: boolean }} [opts]
    */
-  async setAsync(key, value, { createdAt } = {}) {
+  async setAsync(key, value, { createdAt, newGeneration = false } = {}) {
     this.#asyncGen.set(key, (this.#asyncGen.get(key) ?? 0) + 1);
     this.#tombstones.delete(key);
     const syncBefore = this.#syncGen.get(key) ?? 0;
@@ -329,7 +334,7 @@ export class SealedStore {
     for (let attempt = 0; attempt < 32; attempt++) {
       const raw = await this.#backend.read(slot);
       const now = Date.now();
-      const record = { version: nextVersion(raw?.version), createdAt: createdAt ?? now, lastUsedAt: now, value };
+      const record = { version: nextVersion(newGeneration ? undefined : raw?.version), createdAt: createdAt ?? now, lastUsedAt: now, value };
       if (await this.#backend.cas(slot, raw?.version, await this.#encode(slot, record))) {
         if (this.#syncLegacy && (this.#syncGen.get(key) ?? 0) !== syncBefore) {
           // A synchronous set() or delete() came in while this write was being sealed: it is the newer
@@ -382,6 +387,23 @@ export class SealedStore {
    * @returns {Promise<boolean>}
    */
   async deleteIf(key, version) {
+    return this.#deleteIf(key, version);
+  }
+
+  /**
+   * The version of `key`'s entry, read without decrypting (undefined: none). Its generation, the part
+   * before the dot, is set when a sign-in writes the entry and kept by every later write of it.
+   * @param {string} key
+   * @returns {Promise<string|undefined>}
+   */
+  async versionOf(key) {
+    if (this.#tombstones.has(key)) return undefined;
+    const raw = await this.#backend.read(await this.slotOf(key));
+    return isVersion(raw?.version) ? raw.version : undefined;
+  }
+
+  /** @param {string} key @param {string} version */
+  async #deleteIf(key, version) {
     const ok = !!(await this.#backend.cas(await this.slotOf(key), version, undefined));
     if (ok) this.#logical.delete(key);
     return ok;

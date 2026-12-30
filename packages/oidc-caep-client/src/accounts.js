@@ -589,28 +589,63 @@ export class AccountManager extends Emitter {
       // ('ended' or 'updated') as it goes, and the first failure is thrown once, at the end. A redelivery
       // then finds the accounts already ended unchanged, and announces only the rest.
       let failure;
+      /** Accounts whose tokens this tab cannot read, by key, with the generation of their entry. */
+      const capture = {};
       for (const a of this.list().filter((x) => subjectMatches(signalSubject(evt), this.identity(x.key)))) {
         try {
-          // Applied late, from the receiver's retry list: a sign-in after the SET was issued is not what
-          // it is about, so tokens created after its iat (plus retryClockSkewMs) are left alone.
-          if (evt?.deferred && Number.isFinite(evt.iat)) {
-            const entry = await this.#store.getEntry(a.key, { strict: true });
-            // iat is in whole seconds: compare createdAt at the same precision, so the second of the iat counts.
-            if (entry && Math.floor(entry.createdAt / 1000) * 1000 > evt.iat * 1000 + this.#opts.retryClockSkewMs) continue;
-          }
+          if (!(await this.#mayApply(a.key, evt, capture))) continue;
           if (action === 'end') await this.#end(a.key, `The identity provider reported ${evt.name ?? 'a security event'}.`, { strict: true });
           else await this.#tokensGone(a.key, { remove: true, strict: true });
         } catch (err) {
           failure ??= err;
         }
       }
-      if (failure) throw failure;
+      if (failure) {
+        if (Object.keys(capture).length) failure.capture = capture;
+        throw failure;
+      }
     } catch (err) {
       const e = new OIDCClientError('The token cache could not be changed for a security event; it is left for redelivery',
         { code: err?.code === 'cache_key_unavailable' ? 'cache_key_unavailable' : 'cache_unavailable', cause: err });
       /** @type {any} */ (e).retryable = true;
+      if (err?.capture) /** @type {any} */ (e).capture = err.capture;
       throw e;
     }
+  }
+
+  /**
+   * Whether an event may act on one account's tokens.
+   *
+   * Readable tokens: yes, except that an event applied late, from the receiver's retry list, leaves
+   * tokens created after its iat (plus retryClockSkewMs) alone.
+   *
+   * Tokens this tab cannot read (under a key it does not hold): on time, they are NOT removed; their
+   * generation is recorded in `capture` and the failure thrown, so the SET is delivered again. Applied
+   * late, the receiver hands back what was recorded (`evt.captured`): the entry is removed, by
+   * compare-and-set, only if it still carries the generation recorded, so it is the same sign-in; a newer
+   * sign-in, or an entry that was not recorded, is kept.
+   */
+  async #mayApply(key, evt, capture) {
+    let entry;
+    try {
+      entry = await this.#store.getEntry(key, { strict: true });
+    } catch (err) {
+      if (!err?.unreadable) throw err;
+      const version = await this.#store.versionOf(key);
+      const generation = version?.split('.')[0];
+      if (!evt?.deferred) {
+        if (generation) capture[key] = generation;
+        throw err;
+      }
+      const recorded = evt.captured?.[key];
+      if (!recorded || recorded !== generation) return false;
+      if (!(await this.#store.deleteIf(key, /** @type {string} */ (version)))) throw err;
+      return true;
+    }
+    // iat is in whole seconds: compare createdAt at the same precision, so the second of the iat counts.
+    if (entry && evt?.deferred && Number.isFinite(evt.iat)
+      && Math.floor(entry.createdAt / 1000) * 1000 > evt.iat * 1000 + this.#opts.retryClockSkewMs) return false;
+    return true;
   }
 
   /**

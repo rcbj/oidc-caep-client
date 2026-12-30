@@ -1427,6 +1427,27 @@ describe('SSF / CAEP receiver (poll)', () => {
       await r.stop();
     });
 
+    it('what a handler recorded when the event went on the list is handed back to it on every re-apply', async () => {
+      let t = 0;
+      const seen = [];
+      const r = await receiver({ pollIntervalMs: 60_000, now: () => t, retryWindowMs: 0 });
+      let n = 0;
+      r.onSessionRevoked((e) => {
+        n += 1;
+        if (e.deferred) seen.push(e.captured);
+        throw Object.assign(notYet(), { capture: { first: n } });
+      }).onError(() => {});
+      await r.start();
+      await settle();
+      const s = stream(r);
+      s.queue.set('c', await op.makeSet(s, CAEP.SESSION_REVOKED, {}, alice()));
+      await r.poll();
+      await r.poll();
+      await r.poll();
+      assert.deepEqual(seen, [{ first: 1 }, { first: 1 }], 'the capture from when it was listed, each time');
+      await r.stop();
+    });
+
     it('the default retry budget is 100 entries per call', async () => {
       let t = 0;
       let tries = 0;
@@ -2528,33 +2549,98 @@ describe('token cache with a provider: lifetimes, refresh races, signals, DPoP m
       assert.deepEqual(ended, ['erin'], 'the redelivery announces only the account still to end');
     });
 
-    it('two accounts, the first unreadable: the second is ended in the same pass, and the pass fails once', async () => {
-      const client = await newClient();
-      const keys = { k2: new Uint8Array(32).fill(2) };
-      let current = 'k2';
-      const provider = {
-        current: async () => ({ kid: current, key: keys[current] }),
-        byId: async (kid) => keys[kid],
-        indexKey: async () => new Uint8Array(32).fill(3),
+    describe('tokens this tab cannot read', () => {
+      /**
+       * Tab B holds k1. Process A holds k1, k2 and k3, and has re-sealed dave's tokens under k2 (the same
+       * sign-in), so B cannot read them; erin's are readable. An event names both.
+       */
+      const setup = async () => {
+        const client = await newClient();
+        const map = new Map();
+        const index = new Uint8Array(32).fill(3);
+        const keys = { k1: new Uint8Array(32).fill(1), k2: new Uint8Array(32).fill(2), k3: new Uint8Array(32).fill(4) };
+        const a = { current: 'k2' };
+        const providerA = { current: async () => ({ kid: a.current, key: keys[a.current] }), byId: async (kid) => keys[kid], indexKey: async () => index };
+        const storeA = new MemoryTokenStore({ map, cacheKeyProvider: providerA });
+        const storeB = new MemoryTokenStore({ map, cacheKeyProvider: new StaticCacheKeyProvider({ k1: keys.k1 }, 'k1', index) });
+        const m = await tab(client, storeB);
+        const erin = await add(m, 'erin');
+        const dave = await add(m, 'dave'); // the active account, so ending erin activates nothing
+        const reseal = async () => {
+          const e = await storeA.getEntry(dave.account.key);
+          assert.ok(await storeA.compareAndSet(dave.account.key, e.version, e.value, { createdAt: e.createdAt, lastUsedAt: e.lastUsedAt }));
+        };
+        await reseal();
+        const generation = (await storeA.versionOf(dave.account.key)).split('.')[0];
+        const rr = fakeReceiver();
+        m.revokeOnSignals(rr);
+        const ended = [];
+        m.on('ended', (x) => ended.push(x.sub));
+        const both = { format: 'aliases', identifiers: [Subject.issSub(op.issuer, 'dave'), Subject.issSub(op.issuer, 'erin')] };
+        const late = (captured) => ({ iat: Date.now() / 1000 + 3600, deferred: true, captured });
+        return { client, m, a, storeA, storeB, dave, erin, reseal, generation, rr, ended, both, late };
       };
-      const store = new MemoryTokenStore({ cacheKeyProvider: provider });
-      const m = await tab(client, store);
-      const dave = await add(m, 'dave'); // its tokens are under k2
-      keys.k1 = new Uint8Array(32).fill(1);
-      current = 'k1';
-      const erin = await add(m, 'erin'); // the list and erin's tokens are under k1
-      delete keys.k2; // and this process no longer holds k2, which dave's tokens are under
-      const rr = fakeReceiver();
-      m.revokeOnSignals(rr);
-      const both = { format: 'aliases', identifiers: [Subject.issSub(op.issuer, 'dave'), Subject.issSub(op.issuer, 'erin')] };
-      let failures = 0;
-      await rr.deliver(RISC.ACCOUNT_DISABLED, both, { iat: Date.now() / 1000 + 120, deferred: true }).catch((e) => {
-        failures += 1;
-        assert.equal(e.code, 'cache_key_unavailable');
+
+      it('(a) on time: the unreadable tokens stay, the readable account is ended, and the event fails once for redelivery', async () => {
+        const { m, storeA, dave, erin, generation, rr, ended, both } = await setup();
+        let failures = 0;
+        await rr.deliver(RISC.ACCOUNT_DISABLED, both).catch((e) => {
+          failures += 1;
+          assert.equal(e.retryable, true);
+          assert.deepEqual(e.capture, { [dave.account.key]: generation }, 'the unreadable entry is recorded');
+        });
+        assert.equal(failures, 1);
+        assert.deepEqual(ended, ['erin'], 'what was removed is announced');
+        assert.equal(m.get(erin.account.key).status, 'ended');
+        assert.ok(await storeA.getAsync(dave.account.key), 'the tokens this tab cannot read are still there');
+        assert.notEqual(m.get(dave.account.key).status, 'ended');
       });
-      assert.equal(failures, 1, 'the pass fails once');
-      assert.equal(m.get(erin.account.key).status, 'ended', 'the readable account is ended in the same pass');
-      assert.notEqual(m.get(dave.account.key).status, 'ended', 'the unreadable one is left for the redelivery');
+
+      it('(b) late: the recorded entry is removed while it is the same sign-in, after a touch and after a re-seal', async () => {
+        const { m, a, storeA, dave, reseal, generation, rr, ended, both, late } = await setup();
+        await reseal(); // a touch by the process that holds the key
+        a.current = 'k3';
+        await reseal(); // and a re-seal under another key
+        assert.equal((await storeA.versionOf(dave.account.key)).split('.')[0], generation, 'the generation is unchanged');
+        await rr.deliver(RISC.ACCOUNT_DISABLED, both, late({ [dave.account.key]: generation }));
+        assert.equal(await storeA.getAsync(dave.account.key), undefined, 'removed');
+        assert.equal(m.get(dave.account.key).status, 'ended');
+        assert.ok(ended.includes('dave'));
+      });
+
+      it('(c) late: a new sign-in since, or an entry that was not recorded, is kept', async () => {
+        const { m, storeA, dave, generation, rr, both, late } = await setup();
+        const e = await storeA.getEntry(dave.account.key);
+        await storeA.setAsync(dave.account.key, e.value, { newGeneration: true }); // a new sign-in in process A
+        assert.notEqual((await storeA.versionOf(dave.account.key)).split('.')[0], generation);
+        await rr.deliver(RISC.ACCOUNT_DISABLED, both, late({ [dave.account.key]: generation }));
+        assert.ok(await storeA.getAsync(dave.account.key), 'the new sign-in is kept');
+        assert.notEqual(m.get(dave.account.key).status, 'ended');
+        await rr.deliver(RISC.ACCOUNT_DISABLED, both, late({}));
+        assert.ok(await storeA.getAsync(dave.account.key), 'an entry that was not recorded is kept');
+        // A sign-in always starts a new generation, even over an entry that is still there.
+        const [g1] = (await storeA.versionOf(dave.account.key)).split('.');
+        const tm = new TokenManager(await newClient(), { store: storeA, autoRefresh: false });
+        await tm.set(dave.account.key, TokenSet.from((await storeA.getAsync(dave.account.key))));
+        assert.notEqual((await storeA.versionOf(dave.account.key)).split('.')[0], g1);
+        tm.close();
+      });
+
+      it('(d) late: an entry that changes between the read and the removal is not removed', async () => {
+        const { storeA, storeB, dave, reseal, generation, rr, both, late } = await setup();
+        const backend = storeB.backend;
+        const cas = backend.cas.bind(backend);
+        let armed = true;
+        backend.cas = async (slot, expected, next) => {
+          if (armed && next === undefined) {
+            armed = false;
+            await reseal(); // process A writes in between
+          }
+          return cas(slot, expected, next);
+        };
+        await assert.rejects(rr.deliver(RISC.ACCOUNT_DISABLED, both, late({ [dave.account.key]: generation })), (e) => e.retryable === true);
+        assert.ok(await storeA.getAsync(dave.account.key), 'not removed blindly');
+      });
     });
 
     it('a key provider that fails while an event is applied leaves the account and the event for redelivery', async () => {
