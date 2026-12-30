@@ -1539,10 +1539,41 @@ describe('SSF / CAEP receiver (poll)', () => {
       assert.equal((await run({ cacheLifetimeMs: DAY }, 60_000 + DAY + 59_999)).applied, 1);
       assert.equal((await run({ cacheLifetimeMs: 0 }, deadline - 1)).applied, 1);
       assert.equal((await run({ cacheLifetimeMs: 0 }, deadline)).applied, 0);
-      // An explicit retryListMaxAgeMs wins, counted from the first failure; 0 is no age limit.
+      // An explicit retryListMaxAgeMs above 0 wins, counted from the first failure.
       assert.equal((await run({ retryListMaxAgeMs: 120_000 }, 120_000)).applied, 0);
       assert.equal((await run({ retryListMaxAgeMs: 120_000 }, 119_999)).applied, 1);
-      assert.equal((await run({ retryListMaxAgeMs: 0 }, 365 * DAY)).applied, 1);
+    });
+
+    it('a retryListMaxAgeMs of 0 or less is the default deadline, not no deadline', async () => {
+      const DAY = 86_400_000;
+      const deadline = 60_000 + 30 * DAY + 60_000;
+      for (const retryListMaxAgeMs of [0, -1]) {
+        for (const [at, applied] of [[deadline - 1, 1], [deadline, 0]]) {
+          let t = 0;
+          let ready = false;
+          let n = 0;
+          const errors = [];
+          const r = await receiver({ pollIntervalMs: 60_000, now: () => t, retryWindowMs: 60_000, retryListMaxAgeMs });
+          r.onSessionRevoked(() => {
+            if (!ready) throw notYet();
+            n += 1;
+          }).onError((err) => errors.push(err.code));
+          await r.start();
+          await settle();
+          const s = stream(r);
+          s.queue.set('z', await op.makeSet(s, CAEP.SESSION_REVOKED, {}, alice()));
+          await r.poll();
+          t = 60_000;
+          await r.poll();
+          assert.equal(r.deferredCount, 1);
+          t = at;
+          ready = true;
+          await r.poll();
+          await r.stop();
+          assert.equal(n, applied, `${retryListMaxAgeMs} at ${at}`);
+          assert.equal(errors.filter((c) => c === 'event_retry_expired').length, 1 - applied);
+        }
+      }
     });
 
     it('revokeOnSignals() gives the receiver the cache\'s absolute lifetime, unless the application set one', async () => {
@@ -2873,6 +2904,37 @@ describe('token cache with a provider: lifetimes, refresh races, signals, DPoP m
           assert.ok(!ended.includes('dave'));
         });
       }
+
+      it('late: a new sign-in that signs out again before the account change keeps its sign-out', async () => {
+        const { m, storeB, dave, generation, rr, ended, both, late } = await setup();
+        const backend = storeB.backend;
+        const cas = backend.cas.bind(backend);
+        const read = backend.read.bind(backend);
+        const daveSlot = await storeB.slotOf(dave.account.key);
+        let removed = false;
+        let reads = 0;
+        let injected = false;
+        backend.cas = async (slot, expected, next) => {
+          const ok = await cas(slot, expected, next);
+          if (!removed && ok && next === undefined && slot === daveSlot) removed = true;
+          return ok;
+        };
+        backend.read = async (slot) => {
+          const value = await read(slot);
+          // After the removal, the account change reads the list twice (#end's, then #leave's) before it
+          // changes it: a sign-in and its sign-out land in between.
+          if (removed && !injected && slot !== daveSlot && ++reads === 2) {
+            injected = true;
+            await add(m, 'dave');
+            await m.signOut(dave.account.key, { endSession: false });
+          }
+          return value;
+        };
+        await rr.deliver(RISC.ACCOUNT_DISABLED, both, late({ [dave.account.key]: generation }));
+        assert.equal(injected, true, 'the sign-in and sign-out landed in between');
+        assert.equal(m.get(dave.account.key).status, 'signed-out', 'the sign-out stands');
+        assert.ok(!ended.includes('dave'), 'and no ended event fires for it');
+      });
 
       it('a change another tab announces for an account clears what this tab noted about not opening its tokens', async () => {
         const client = await newClient();

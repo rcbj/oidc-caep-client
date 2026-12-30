@@ -146,10 +146,9 @@ const SSF_URL_MEMBERS = ['jwks_uri', 'configuration_endpoint', 'status_endpoint'
  * @property {number} [retryListSize] How many such events the list holds; the oldest is dropped, and that is
  *           logged. Default 10000.
  * @property {number} [retryListMaxAgeMs] How long, from its first failure, an event stays on the list; one
- *           past it is dropped before the list is tried, and that is logged once per pass. `0`: no age limit
- *           (the list is then bounded by `retryListSize` only). Default: `retryWindowMs` + the token cache's
- *           absolute lifetime (`cacheLifetimeMs`) + 60 seconds, so no tokens the event is about can still be
- *           in the cache when it is dropped.
+ *           past it is dropped before the list is tried, and that is logged once per pass. Unset, `0` or
+ *           less: the default, `retryWindowMs` + the token cache's absolute lifetime (`cacheLifetimeMs`) + 60
+ *           seconds, so no tokens the event is about can still be in the cache when it is dropped.
  * @property {number} [cacheLifetimeMs] The token cache's absolute lifetime, for the default
  *           `retryListMaxAgeMs`. `AccountManager.revokeOnSignals()` gives the receiver its own unless this is
  *           set. Default 30 days, which is also used for `0` (no absolute lifetime).
@@ -722,7 +721,7 @@ export class SSFReceiver {
       // Before anything is tried: an event past its deadline is dropped, not applied.
       let expired = 0;
       for (const [id, item] of [...this.#deferred]) {
-        if (item.deadline !== undefined && now >= item.deadline) {
+        if (now >= item.deadline) {
           this.#deferred.delete(id);
           expired += 1;
         }
@@ -769,14 +768,14 @@ export class SSFReceiver {
 
   /**
    * When an event that first failed at `first` leaves the retry list unapplied: `retryListMaxAgeMs` after
-   * it when the application set one (`0`: never), otherwise `retryWindowMs` + the token cache's absolute
+   * it when the application set one above 0, otherwise `retryWindowMs` + the token cache's absolute
    * lifetime (30 days when it has none) + 60 seconds.
    * @param {number} first
-   * @returns {number|undefined}
+   * @returns {number}
    */
   #deadline(first) {
     const set = this.#cfg.retryListMaxAgeMs;
-    if (set !== undefined) return set > 0 ? first + set : undefined;
+    if (Number.isFinite(set) && /** @type {number} */ (set) > 0) return first + /** @type {number} */ (set);
     const lifetime = this.#cacheLifetime || this.#cfg.cacheLifetimeMs || DEFAULT_CACHE_LIFETIME_MS;
     return first + this.#cfg.retryWindowMs + lifetime + DEADLINE_MARGIN_MS;
   }

@@ -3,7 +3,7 @@ import { subjectMatches } from './caep/subjects.js';
 import { OAuthError, OIDCClientError } from './errors.js';
 import { asSealedStore, IndexedDBTokenStore, MemoryTokenStore, WebStorageTokenStore } from './stores.js';
 import { TokenManager } from './token-manager.js';
-import { base64url, digest, Emitter, withLock } from './util.js';
+import { base64url, digest, Emitter, randomToken, withLock } from './util.js';
 
 /** ID token claims an account record keeps, for display and for naming the account to the OP. No tokens. */
 const PROFILE_CLAIMS = ['iss', 'sub', 'sid', 'name', 'given_name', 'family_name', 'preferred_username', 'email',
@@ -64,6 +64,8 @@ export const SIGNAL_REVOCATIONS = Object.freeze({
  * @property {number} addedAt
  * @property {number} lastUsedAt
  * @property {number} [changedAt]  When the status last left `signed-in`.
+ * @property {string} [signInId]  Opaque, new on every sign-in: a change that started before a sign-in
+ *           leaves the account to it.
  */
 
 /**
@@ -394,7 +396,7 @@ export class AccountManager extends Emitter {
         this.#accounts.set(key, account);
       }
       for (const c of PROFILE_CLAIMS) delete account[c];
-      Object.assign(account, pick(claims, PROFILE_CLAIMS), { status: 'signed-in', lastUsedAt: Date.now() });
+      Object.assign(account, pick(claims, PROFILE_CLAIMS), { status: 'signed-in', lastUsedAt: Date.now(), signInId: randomToken(12) });
       delete account.endedReason;
       delete account.changedAt;
       await this.#tokens.set(key, tokenSet, { schedule: false });
@@ -551,11 +553,11 @@ export class AccountManager extends Emitter {
    * `strict`: a failure to delete the tokens is thrown, and the account is left as it was. `tokensGone`:
    * the tokens were removed already (see #leave).
    */
-  async #end(key, reason, { strict = false, tokensGone = false } = {}) {
+  async #end(key, reason, { strict = false, tokensGone = false, seen = undefined } = {}) {
     await this.#load();
     const a = this.#accounts.get(key);
     if (!a || (a.status !== 'signed-in' && a.status !== 'tokens-missing')) return a && { ...a };
-    const { account, signedInSince } = await this.#leave(key, 'ended', { revoke: false, reason, strict, tokensGone });
+    const { account, signedInSince } = await this.#leave(key, 'ended', { revoke: false, reason, strict, tokensGone, seen });
     if (signedInSince) return this.get(key);
     // During its onActivate the account is not active yet; #activate sees the status when the hook returns.
     if (this.#activating !== key) await this.#afterLeaving(key);
@@ -639,8 +641,11 @@ export class AccountManager extends Emitter {
           // 'removed': #mayApply has removed the tokens itself, by compare-and-set; what is in the slot now
           // is a newer sign-in, which is neither read nor removed.
           const tokensGone = may === 'removed';
-          if (action === 'end') await this.#end(a.key, `The identity provider reported ${evt.name ?? 'a security event'}.`, { strict: true, tokensGone });
-          else await this.#tokensGone(a.key, { remove: !tokensGone, strict: true, removed: tokensGone });
+          // `seen`: the sign-in the event was read against. When another has happened since (it may have
+          // signed out again already), the account is left as that one made it.
+          const seen = { signInId: a.signInId };
+          if (action === 'end') await this.#end(a.key, `The identity provider reported ${evt.name ?? 'a security event'}.`, { strict: true, tokensGone, seen });
+          else await this.#tokensGone(a.key, { remove: !tokensGone, strict: true, removed: tokensGone, seen });
         } catch (err) {
           failure ??= err;
         }
@@ -708,13 +713,13 @@ export class AccountManager extends Emitter {
    * The account's tokens are gone (a lifetime passed) or are to go (a claims change): it stays listed as
    * `tokens-missing`, so `resume()` can ask the OP for new ones.
    */
-  async #tokensGone(key, { remove = false, strict = false, removed = false } = {}) {
+  async #tokensGone(key, { remove = false, strict = false, removed = false, seen = undefined } = {}) {
     if (remove && strict) await this.#tokens.delete(key);
     else if (remove) await this.#tokens.delete(key).catch(() => {});
     let changed = false;
     await this.#mutate(async () => {
       // `removed`: the caller removed them by compare-and-set; an entry there now is a newer sign-in.
-      if (removed && (await this.#store.versionOf(key)) !== undefined) return;
+      if (removed && await this.#signedInSince(key, seen)) return;
       if (this.#accounts.get(key)?.status === 'signed-in') {
         this.#setStatus(key, 'tokens-missing');
         changed = true;
@@ -725,6 +730,18 @@ export class AccountManager extends Emitter {
       this.emit('updated', this.get(key));
       this.emit('change');
     }
+  }
+
+  /**
+   * Inside #mutate, after the caller removed the account's tokens itself: whether a sign-in has happened
+   * since `seen` was read (a new `signInId`, or tokens back in the slot). It may have signed out already.
+   * @param {string} key
+   * @param {{ signInId?: string }} [seen]
+   */
+  async #signedInSince(key, seen) {
+    const now = this.#accounts.get(key);
+    if (seen && now && now.signInId !== seen.signInId) return true;
+    return (await this.#store.versionOf(key)) !== undefined;
   }
 
   /** Cancels refresh timers and stops listening to other tabs (call on shutdown). */
@@ -751,7 +768,7 @@ export class AccountManager extends Emitter {
    * a newer sign-in: it is not read (no `onLeave` with it) and not removed, and when it is there under the
    * list's lock the account is left as that sign-in made it (`signedInSince`).
    */
-  async #leave(key, status, { revoke, reason, strict = false, tokensGone = false }) {
+  async #leave(key, status, { revoke, reason, strict = false, tokensGone = false, seen = undefined }) {
     await this.#load();
     const a = this.#mustGet(key);
     const cached = tokensGone ? undefined : await this.#tokens.get(key);
@@ -764,7 +781,7 @@ export class AccountManager extends Emitter {
     else await this.#tokens.delete(key, { revoke }).catch(() => {});
     let signedInSince = false;
     await this.#mutate(async () => {
-      if (tokensGone && (await this.#store.versionOf(key)) !== undefined) {
+      if (tokensGone && await this.#signedInSince(key, seen)) {
         signedInSince = true;
         return;
       }
