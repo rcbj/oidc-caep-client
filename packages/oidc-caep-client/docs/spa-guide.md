@@ -62,6 +62,8 @@ Register your app as a **public client**:
 | Allowed scopes | `openid profile email`, `offline_access` for refresh tokens, and the CAEP scopes below |
 | CORS origin | your app's origin, e.g. `https://app.example.com` |
 
+`authorizationGrantProfilesSupported` is optional. It lists authorization grant profiles the application implements (draft-ietf-oauth-identity-assertion-authz-grant). The same list can be sent as `authorization_grant_profiles_supported` on a dynamic registration request, or published by `clientIdMetadataDocument()`. When the application does not set it, both omit the member. The library does not add `urn:ietf:params:oauth:grant-profile:id-jag`. Advertising that profile requires `urn:ietf:params:oauth:grant-type:token-exchange` and `urn:ietf:params:oauth:grant-type:jwt-bearer` in `grant_types`.
+
 **CORS is required.** The browser calls the identity provider directly from your origin: discovery, the PAR and token endpoints, UserInfo, revocation, and every SSF endpoint. If the provider doesn't allow your origin, these calls fail with a network error.
 
 **TLS.** Every provider endpoint, and your redirect URIs, must be `https`. Loopback `http` (`localhost`, `127.0.0.1`) is allowed for development. The browser must also trust the provider's certificate. With a self-signed development certificate, open the provider's URL once and accept it, or install a local CA such as mkcert.
