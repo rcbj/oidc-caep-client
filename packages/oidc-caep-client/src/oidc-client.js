@@ -92,13 +92,6 @@ const ENDPOINTS = ['issuer', 'authorization_endpoint', 'token_endpoint', 'jwks_u
  */
 
 /**
- * OpenID Connect Relying Party for a PUBLIC client (a browser app): Authorization Code + PKCE, with the
- * protections RFC 9700 (OAuth 2.0 Security Best Current Practice) and OpenID Connect call for.
- * It holds no client secret and supports no confidential-client authentication.
- *
- * Emits: "tokens" (TokenSet) whenever the token endpoint issues new tokens.
- */
-/**
  * The profiles list to store after a registration. Nothing requested: nothing, whatever the server says. No
  * echo, or one that is not a list of strings: what was sent. An echo that is a list (including `[]` or
  * `null`, which store nothing): the requested profiles it names, in the requested order.
@@ -117,6 +110,13 @@ function profilesAfterRegistration(requested, registration) {
   return kept.length ? kept : undefined;
 }
 
+/**
+ * OpenID Connect Relying Party for a PUBLIC client (a browser app): Authorization Code + PKCE, with the
+ * protections RFC 9700 (OAuth 2.0 Security Best Current Practice) and OpenID Connect call for.
+ * It holds no client secret and supports no confidential-client authentication.
+ *
+ * Emits: "tokens" (TokenSet) whenever the token endpoint issues new tokens.
+ */
 export class OIDCClient extends Emitter {
   /** @type {Record<string, any>} */
   metadata;
