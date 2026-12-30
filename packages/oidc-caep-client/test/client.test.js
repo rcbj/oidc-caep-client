@@ -940,22 +940,43 @@ describe('dynamic client registration', () => {
     assert.deepEqual(client.config.authorizationGrantProfilesSupported, [profile]);
   });
 
-  it('stores the profiles list the server registered when its response names one', async () => {
+  it('stores the requested profiles the server echoes, never more, and never fails over the echo', async () => {
     const profile = 'urn:ietf:params:oauth:grant-profile:id-jag';
     const grants = ['authorization_code', 'urn:ietf:params:oauth:grant-type:token-exchange', 'urn:ietf:params:oauth:grant-type:jwt-bearer'];
-    op = await createStubProvider({ registrationOverride: { authorization_grant_profiles_supported: ['urn:example:narrowed'] } });
-    const { client } = await OIDCClient.register(op.metadata, {
-      ...request(),
-      grant_types: grants,
-      authorization_grant_profiles_supported: [profile, 'urn:example:narrowed'],
-    }, { fetch: op.fetch });
-    assert.deepEqual(op.state.registrations[0].body.authorization_grant_profiles_supported, [profile, 'urn:example:narrowed']);
-    assert.deepEqual(client.config.authorizationGrantProfilesSupported, ['urn:example:narrowed']);
-    op = await createStubProvider({ registrationOverride: { authorization_grant_profiles_supported: [] } });
-    await assert.rejects(
-      OIDCClient.register(op.metadata, { ...request(), grant_types: grants, authorization_grant_profiles_supported: [profile] }, { fetch: op.fetch }),
-      (e) => e.code === 'registration_mismatch' && /authorization_grant_profiles_supported/.test(e.message),
-    );
+    const stored = async (echo, requested) => {
+      op = await createStubProvider({ registrationOverride: echo === undefined ? {} : { authorization_grant_profiles_supported: echo } });
+      const { client } = await OIDCClient.register(op.metadata, {
+        ...request(),
+        grant_types: grants,
+        ...(requested ? { authorization_grant_profiles_supported: requested } : {}),
+      }, { fetch: op.fetch });
+      assert.equal(op.state.registrations.length, 1);
+      return client.config.authorizationGrantProfilesSupported;
+    };
+    const requested = [profile, 'urn:example:a'];
+    // A server that adds ID-JAG does not make this client claim it.
+    assert.deepEqual(await stored([profile, 'urn:example:a'], ['urn:example:a']), ['urn:example:a']);
+    assert.equal(await stored([profile], ['urn:example:a']), undefined);
+    // Narrowed, kept in the requested order.
+    assert.deepEqual(await stored(['urn:example:a'], requested), ['urn:example:a']);
+    assert.deepEqual(await stored(['urn:example:a', ` ${profile} `], requested), requested);
+    // An empty or null echo stores none, and the registration still succeeds.
+    assert.equal(await stored([], requested), undefined);
+    assert.equal(await stored(null, requested), undefined);
+    // A malformed echo is ignored: what was sent is stored.
+    assert.deepEqual(await stored('urn:example:a', requested), requested);
+    assert.deepEqual(await stored([profile, 7], requested), requested);
+    assert.deepEqual(await stored({ profile }, requested), requested);
+    // An echo when nothing was requested is ignored.
+    assert.equal(await stored([profile], undefined), undefined);
+    // A list from the config is narrowed the same way, under either name.
+    for (const name of ['authorizationGrantProfilesSupported', 'authorization_grant_profiles_supported']) {
+      op = await createStubProvider({ registrationOverride: { authorization_grant_profiles_supported: [] } });
+      const { client } = await OIDCClient.register(op.metadata, { ...request(), grant_types: grants }, { fetch: op.fetch, [name]: [profile] });
+      assert.deepEqual(op.state.registrations[0].body.authorization_grant_profiles_supported, [profile]);
+      assert.equal(Object.hasOwn(client.config, 'authorizationGrantProfilesSupported'), false);
+      assert.equal(Object.hasOwn(client.config, 'authorization_grant_profiles_supported'), false);
+    }
   });
 
   it('refuses a confidential registration or a substituted alg', async () => {

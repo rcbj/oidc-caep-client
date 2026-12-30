@@ -98,6 +98,25 @@ const ENDPOINTS = ['issuer', 'authorization_endpoint', 'token_endpoint', 'jwks_u
  *
  * Emits: "tokens" (TokenSet) whenever the token endpoint issues new tokens.
  */
+/**
+ * The profiles list to store after a registration. Nothing requested: nothing, whatever the server says. No
+ * echo, or one that is not a list of strings: what was sent. An echo that is a list (including `[]` or
+ * `null`, which store nothing): the requested profiles it names, in the requested order.
+ * @param {readonly string[] | undefined} requested
+ * @param {Record<string, any>} registration
+ * @returns {string[] | undefined}
+ */
+function profilesAfterRegistration(requested, registration) {
+  if (!requested) return undefined;
+  if (!Object.hasOwn(registration, 'authorization_grant_profiles_supported')) return [...requested];
+  const echo = registration.authorization_grant_profiles_supported;
+  if (echo === null) return undefined;
+  if (!Array.isArray(echo) || echo.some((item) => typeof item !== 'string')) return [...requested];
+  const named = new Set(echo.map((item) => item.trim()));
+  const kept = requested.filter((profile) => named.has(profile));
+  return kept.length ? kept : undefined;
+}
+
 export class OIDCClient extends Emitter {
   /** @type {Record<string, any>} */
   metadata;
@@ -201,25 +220,19 @@ export class OIDCClient extends Emitter {
       // A confidential registration is not what was asked for, and this client would ignore the secret.
       throw new ValidationError('The OP registered a confidential client (it issued a client_secret); only public clients are supported', { code: 'registration_mismatch', response: registration });
     }
-    let registeredProfiles = request.authorization_grant_profiles_supported;
-    if (Object.hasOwn(registration, 'authorization_grant_profiles_supported')) {
-      try {
-        registeredProfiles = readAuthorizationGrantProfiles({
-          authorization_grant_profiles_supported: registration.authorization_grant_profiles_supported,
-        });
-      } catch (e) {
-        throw new ValidationError(`The OP registered an unusable authorization_grant_profiles_supported: ${e.message}`, { code: 'registration_mismatch', response: registration });
-      }
-    }
+    // The list is the profiles THIS client implements (draft-ietf-oauth-identity-assertion-authz-grant-06 §8):
+    // the server's echo may narrow it, never widen it. The client already exists at the server by now, so an
+    // echo this client cannot use is ignored rather than failing the registration.
+    const registeredProfiles = profilesAfterRegistration(request.authorization_grant_profiles_supported, registration);
     const client = await OIDCClient.fromMetadata(providerMetadata, {
       redirectUri: registration.redirect_uris?.[0] ?? request.redirect_uris[0],
       postLogoutRedirectUri: registration.post_logout_redirect_uris?.[0] ?? request.post_logout_redirect_uris?.[0],
       ...config,
       clientId: registration.client_id,
       idTokenSignedResponseAlg: registration.id_token_signed_response_alg ?? request.id_token_signed_response_alg ?? 'RS256',
-      // What was registered: the server's list when its response names one (it may narrow what was asked),
-      // otherwise the request's, which is the config's list when both named it (they agree, above).
-      ...(registeredProfiles ? { authorizationGrantProfilesSupported: registeredProfiles } : {}),
+      // What was registered (profilesAfterRegistration, above), under both names, so a list in the config does not outlive an echo that narrowed it to none.
+      authorizationGrantProfilesSupported: registeredProfiles,
+      authorization_grant_profiles_supported: undefined,
     });
     return { client, registration };
   }
