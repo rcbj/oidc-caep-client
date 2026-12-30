@@ -137,7 +137,13 @@ const SSF_URL_MEMBERS = ['jwks_uri', 'configuration_endpoint', 'status_endpoint'
  * @property {number} [retryListSize] How many such events the list holds; the oldest is dropped, and that is
  *           logged. Default 10000.
  * @property {number} [retryListMaxAgeMs] How long an event stays on the list; an older one is dropped, and
- *           that is logged. Default 86400000 (24 hours).
+ *           that is logged. Default 0: no age limit (the list is bounded by `retryListSize`, and a session it
+ *           is about can live for weeks).
+ * @property {number} [retryTrackSize] How many SETs' first failures are remembered for `retryWindowMs`; the
+ *           oldest is forgotten, and a forgotten SET that fails again is past its window at once. Default 10000.
+ * @property {number} [retryBudget] At most this many events from the retry list are tried per poll or
+ *           `receiveSet()`, in turn, so a long list does not hold a poll up. Default 100.
+ * @property {number} [retryBudgetMs] And for at most this long. Default 2000.
  * @property {() => number} [now] The clock, in milliseconds, for the retry window. Default `Date.now`.
  *           Default 5. A SET that can't be checked for a reason that may pass (a network error, a signing
  *           key not yet in the JWKS) is never reported as an error: it is left for redelivery until it can.
@@ -214,6 +220,10 @@ export class SSFReceiver {
   #attempts = new Map();
   /** jti → when its handlers first failed with a `retryable` error (see `retryWindowMs`). */
   #retryingSince = new Map();
+  /** SETs forgotten from #retryingSince (bounded), with their first failure: past their window if they fail again. */
+  #pastWindow = new Map();
+  /** Whether running out of the retry budget has been logged since the list was last gone through whole. */
+  #budgetLogged = false;
   /** Events refused after `retryWindowMs`, by their jti, with the handlers still to run again. In memory only. */
   #deferred = new Map();
   /** The `pagehide` listener `deleteOnPageHide` adds, while it is added. */
@@ -232,7 +242,10 @@ export class SSFReceiver {
       maxDeliveryAttempts: 5,
       retryWindowMs: 15 * 60_000,
       retryListSize: 10_000,
-      retryListMaxAgeMs: 24 * 60 * 60_000,
+      retryListMaxAgeMs: 0,
+      retryTrackSize: 10_000,
+      retryBudget: 100,
+      retryBudgetMs: 2000,
       now: () => Date.now(),
       allowInsecureRequests: false,
       requireTyp: true,
@@ -618,7 +631,10 @@ export class SSFReceiver {
       /** @type {any} */ (err).retryable = true;
       throw err;
     }
-    if (handled !== 'retry' && events.length) this.#retryingSince.delete(events[0].jti);
+    if (handled !== 'retry' && events.length) {
+      this.#retryingSince.delete(events[0].jti);
+      this.#pastWindow.delete(events[0].jti);
+    }
     return events;
   }
 
@@ -630,12 +646,20 @@ export class SSFReceiver {
    */
   #deferOrWait(jti, events, retry) {
     const now = this.#cfg.now();
-    const first = this.#retryingSince.get(jti) ?? now;
-    if (!this.#retryingSince.has(jti)) {
+    const forgotten = this.#pastWindow.get(jti);
+    const first = forgotten ?? this.#retryingSince.get(jti) ?? now;
+    if (forgotten === undefined && !this.#retryingSince.has(jti)) {
       this.#retryingSince.set(jti, first);
-      if (this.#retryingSince.size > this.#cfg.jtiCacheSize) this.#retryingSince.delete(this.#retryingSince.keys().next().value);
+      while (this.#retryingSince.size > this.#cfg.retryTrackSize) {
+        // Forgotten, not given a new window: if it fails again it is past its window at once.
+        const [oldJti, oldFirst] = this.#retryingSince.entries().next().value;
+        this.#retryingSince.delete(oldJti);
+        this.#pastWindow.set(oldJti, oldFirst);
+        while (this.#pastWindow.size > this.#cfg.retryTrackSize) this.#pastWindow.delete(this.#pastWindow.keys().next().value);
+      }
     }
-    if (now - first < this.#cfg.retryWindowMs) return 'wait';
+    if (forgotten === undefined && now - first < this.#cfg.retryWindowMs) return 'wait';
+    this.#pastWindow.delete(jti);
     this.#retryingSince.delete(jti);
     this.#attempts.delete(jti);
     // The iat it is applied with is the earlier of the SET's and the time it first failed here: a SET
@@ -669,18 +693,36 @@ export class SSFReceiver {
    */
   async #retryDeferred() {
     const now = this.#cfg.now();
-    let expired = 0;
-    for (const [id, item] of [...this.#deferred]) {
-      if (now - item.addedAt >= this.#cfg.retryListMaxAgeMs) {
-        this.#deferred.delete(id);
-        expired += 1;
+    if (this.#cfg.retryListMaxAgeMs > 0) {
+      let expired = 0;
+      for (const [id, item] of [...this.#deferred]) {
+        if (now - item.addedAt >= this.#cfg.retryListMaxAgeMs) {
+          this.#deferred.delete(id);
+          expired += 1;
+        }
+      }
+      if (expired) {
+        this.#emitError(new SSFError('Security events that could not be applied to the token cache for too long were dropped',
+          { code: 'event_retry_expired' }), { phase: 'handler' });
       }
     }
-    if (expired) {
-      this.#emitError(new SSFError('Security events that could not be applied to the token cache for too long were dropped',
-        { code: 'event_retry_expired' }), { phase: 'handler' });
-    }
-    for (const [id, item] of [...this.#deferred]) {
+    // A budget per call, from the front of the list; each entry tried goes to the back, so the next call
+    // starts where this one stopped.
+    const started = this.#cfg.now();
+    const turn = [...this.#deferred.keys()];
+    let tried = 0;
+    for (const id of turn) {
+      if (tried >= this.#cfg.retryBudget || this.#cfg.now() - started >= this.#cfg.retryBudgetMs) {
+        if (!this.#budgetLogged) {
+          this.#budgetLogged = true;
+          this.#emitError(new SSFError('Not every security event waiting to be applied again could be tried in this pass; '
+            + 'the rest are tried in the next', { code: 'event_retry_budget' }), { phase: 'handler', willRetry: true });
+        }
+        return;
+      }
+      const item = this.#deferred.get(id);
+      if (!item) continue;
+      tried += 1;
       for (const h of [...item.handlers]) {
         try {
           // `deferred`: applied late, so a handler acts only on what existed at the SET's `iat`.
@@ -690,8 +732,10 @@ export class SSFReceiver {
           // Still cannot be applied: kept for the next poll or receiveSet(). Logged once, when deferred.
         }
       }
-      if (!item.handlers.size) this.#deferred.delete(id);
+      this.#deferred.delete(id);
+      if (item.handlers.size) this.#deferred.set(id, item);
     }
+    this.#budgetLogged = false;
   }
 
   /** How many events are waiting to be applied again after being refused (see `retryWindowMs`). */
@@ -903,6 +947,7 @@ export class SSFReceiver {
       return;
     }
     this.#retryingSince.delete(jti);
+    this.#pastWindow.delete(jti);
     if (!handled && this.#attempt(jti) < this.#cfg.maxDeliveryAttempts) {
       // Let the redelivery through the replay check: it is the same SET, not handled yet.
       for (const evt of events) this.#seenJtis.delete(evt.jti);

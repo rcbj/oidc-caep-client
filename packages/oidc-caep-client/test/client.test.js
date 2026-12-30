@@ -1343,7 +1343,7 @@ describe('SSF / CAEP receiver (poll)', () => {
       assert.equal(lines.filter((l) => l.includes('key not held yet')).length, 0, 'the retryable failures are not logged one by one');
     });
 
-    it('the retry list is bounded, the oldest dropped, and that is logged; the defaults are 15 minutes and 10000', async () => {
+    it('the retry list is bounded, the oldest dropped, and that is logged; the defaults are 15 minutes, 10000 and no age limit', async () => {
       let t = 0;
       const errors = [];
       const r = await receiver({ pollIntervalMs: 60_000, now: () => t, retryWindowMs: 0, retryListSize: 2 });
@@ -1372,7 +1372,61 @@ describe('SSF / CAEP receiver (poll)', () => {
       u = 15 * 60_000;
       await d.poll();
       assert.equal(d.deferredCount, 1);
+      u += 60 * 24 * 60 * 60_000; // no age limit by default: still listed after 60 days
+      await d.poll();
+      assert.equal(d.deferredCount, 1);
       await d.stop();
+    });
+
+    it('a SET forgotten from the first-failure map is past its window when it fails again', async () => {
+      let t = 0;
+      const errors = [];
+      const r = await receiver({ pollIntervalMs: 60_000, now: () => t, retryTrackSize: 1 });
+      r.onSessionRevoked(() => { throw notYet(); }).onError((err) => errors.push(err.code));
+      await r.start();
+      await settle();
+      const s = stream(r);
+      s.queue.set('A', await op.makeSet(s, CAEP.SESSION_REVOKED, {}, alice()));
+      await r.poll(); // A fails: its window starts
+      s.queue.set('B', await op.makeSet(s, CAEP.SESSION_REVOKED, {}, alice()));
+      t += 1000;
+      await r.poll(); // A is redelivered and waits; B fails for the first time and pushes A out of the map of one
+      assert.equal(r.deferredCount, 0);
+      t += 1000;
+      await r.poll(); // A fails again, forgotten, well inside 15 minutes
+      assert.equal(r.deferredCount, 1, 'A went straight to the retry list');
+      await r.poll();
+      assert.equal(s.errs?.A?.err, 'invalid_request', 'and was refused');
+      assert.equal(s.errs?.B, undefined, 'B keeps its window');
+      assert.equal(s.queue.has('B'), true);
+      await r.stop();
+    });
+
+    it('re-applying the retry list keeps to a budget per call, in turn, and says so once', async () => {
+      let t = 0;
+      const errors = [];
+      const tries = [];
+      const r = await receiver({ pollIntervalMs: 60_000, now: () => t, retryWindowMs: 0, retryBudget: 2 });
+      r.onSessionRevoked((e) => {
+        tries.push(e.jti);
+        throw notYet();
+      }).onError((err) => errors.push(err.code));
+      await r.start();
+      await settle();
+      const s = stream(r);
+      for (const j of ['a', 'b', 'c', 'd', 'e']) s.queue.set(j, await op.makeSet(s, CAEP.SESSION_REVOKED, {}, alice()));
+      await r.poll();
+      assert.equal(r.deferredCount, 5);
+      tries.length = 0;
+      await r.poll();
+      const first = tries.splice(0);
+      assert.equal(first.length, 2, 'one call tries exactly the budget');
+      await r.poll();
+      const second = tries.splice(0);
+      assert.equal(second.length, 2);
+      assert.equal(second.filter((j) => first.includes(j)).length, 0, 'the next call starts after them');
+      assert.equal(errors.filter((c) => c === 'event_retry_budget').length, 1, 'logged once');
+      await r.stop();
     });
 
     it('an event that stays on the list past retryListMaxAgeMs is dropped, and that is logged', async () => {
