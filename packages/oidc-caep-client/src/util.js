@@ -11,6 +11,23 @@ export function base64url(bytes) {
   return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
+/** Bytes of a canonical, unpadded base64url string. Throws on anything else (padding, other characters, unused bits set). */
+export function fromBase64url(value) {
+  if (typeof value !== 'string' || !/^[A-Za-z0-9_-]*$/.test(value)) throw new TypeError('not base64url');
+  const binary = atob(value.replace(/-/g, '+').replace(/_/g, '/'));
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i);
+  // Only the canonical encoding: atob() ignores the unused low bits of the last character, so "AB" and
+  // "AC" would decode alike.
+  if (base64url(out) !== value) throw new TypeError('not canonical base64url');
+  return out;
+}
+
+/** UTF-8 bytes of a string. */
+export function utf8(value) {
+  return encoder.encode(value);
+}
+
 /** A cryptographically random base64url string (default 256 bits). */
 export function randomToken(bytes = 32) {
   return base64url(crypto.getRandomValues(new Uint8Array(bytes)));

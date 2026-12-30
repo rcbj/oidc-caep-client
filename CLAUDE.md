@@ -14,14 +14,14 @@ Signature algorithms: the "Signature algorithms" section of `docs/algorithms.md`
 
 | Path | What it is |
 |---|---|
-| `packages/oidc-caep-client` | The library published to npm as `oidc-caep-client`, version line 0.2. Source is `src/*.js` (`oidc-client.js`, `jws.js` (verifies every algorithm in `algs.js`: jose for RS/PS/ES/Ed25519, noble for the rest), `dpop.js`, `pkce.js`, `token-manager.js`, `accounts.js`, `caep/`). Tests are `test/`. The package is published from the source. `npm run build:types` writes declarations under `types/`, which is not committed. |
+| `packages/oidc-caep-client` | The library published to npm as `oidc-caep-client`, version line 0.3. Source is `src/*.js` (`oidc-client.js`, `jws.js`, `jwe.js`, `dpop.js`, `pkce.js`, `token-manager.js`, `accounts.js`, `stores.js`, `cache-crypto.js`, `caep/`). The JOSE cryptography is in three layers: `algorithm-table.js` is the one place a provider is chosen for each JWS and JWE algorithm; `jws.js`, `jwe.js` and `dpop.js` hold the policy and dispatch on the header's `alg` before calling a provider; `providers/standard.js` is jose, and `providers/iya/` is the library's own code for what jose lacks (post-quantum and hybrid, ES256K, Ed448, X448, ML-DSA, and X25519 ECDH-ES where WebCrypto has no X25519). A row moves to jose by changing it in the table and in the checklist in `test/algorithm-table.test.js`. `stores.js` and `cache-crypto.js` are the token cache: AES-256-GCM envelopes, hashed slot keys, versions for compare-and-set; `docs/token-cache.md` lists every option and default. Tests are `test/`. The package is published from the source. `npm run build:types` writes declarations under `types/`, which is not committed. |
 | `demo` | The static demo. `demo/server.js` serves `demo/public/` (`app.js`, `oidc.json`). |
 | `scripts` | `register-iya-sts-client.mjs` registers the public client on iya-sts; it verifies every call against `--ca` (the live driver passes the root it checked), or against the root taken on first use, and writes a generated test-user password to `demo/generated/<user>.password` (0600) rather than printing it. `version.mjs` stamps the published version. |
 | `docs` | The GitHub Pages site. |
 | `tools/apidocs` | TypeDoc and JSDoc. It is outside the npm workspace because TypeDoc runs on a different TypeScript than the declaration build. |
 | `Dockerfile`, `docker-compose.yml` | The demo image. Compose publishes `PORT` to the same host port. |
 
-The root `package.json` is a private workspace named `oidc-caep-client-monorepo`. Committed manifests stay at `M.N.0` from the root `VERSION` file. The current line is 0.2, so the committed version is 0.2.0.
+The root `package.json` is a private workspace named `oidc-caep-client-monorepo`. Committed manifests stay at `M.N.0` from the root `VERSION` file. The current line is 0.3, so the committed version is 0.3.0.
 
 ## Usage
 

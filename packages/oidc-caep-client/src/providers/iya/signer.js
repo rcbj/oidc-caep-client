@@ -1,20 +1,18 @@
-// Signing a JWS in the browser with every asymmetric algorithm iya-sts accepts for DPoP
-// (sig-interop-vectors/OUTBOUND_SPEC.md). Two kinds of key:
-//
-// - WebCrypto keys (a CryptoKeyPair; the private key can be non-extractable): ES256, ES384, ES512
-//   (raw r || s), PS256/384/512 (salt = hash length), RS256/384/512 and EdDSA with Ed25519.
-// - Keys held as bytes in this page's memory, because WebCrypto has no such algorithm: ES256K
-//   (@noble/curves secp256k1), ML-DSA-44/65/87 and SLH-DSA-SHA2-128s / SLH-DSA-SHAKE-128s
-//   (@noble/post-quantum; pure, empty context), and the composite ML-DSA algorithms of
-//   draft-ietf-jose-pq-composite-sigs in their -07 encoding (DER ECDSA half, 0x04 point). These keys
-//   are always EXTRACTABLE: script in the page can read them. A non-extractable key needs WebCrypto.
+// The `iya` JWS signer: signing a DPoP proof with the algorithms of iya-sts's DPoP verifier
+// (sig-interop-vectors/OUTBOUND_SPEC.md) whose rows in `src/algorithm-table.js` are `iya`, because
+// browsers' WebCrypto has no such algorithm: ES256K (@noble/curves secp256k1), ML-DSA-44/65/87 and
+// SLH-DSA-SHA2-128s / SLH-DSA-SHAKE-128s (@noble/post-quantum; pure, empty context), and the composite
+// ML-DSA algorithms of draft-ietf-jose-pq-composite-sigs in their -07 encoding (DER ECDSA half, 0x04
+// point). Their keys are held as bytes in this page's memory and are always EXTRACTABLE: script in the
+// page can read them. A non-extractable key needs WebCrypto, which is jose's (`src/providers/standard.js`):
+// ES256, ES384, ES512, PS256/384/512, RS256/384/512 and EdDSA with Ed25519. This file was `src/signer.js`.
 //
 // EdDSA with Ed448 is not offered for DPoP: iya-sts refuses it until rcbj/iya-sts#2708.
 
 import { base64url as b64 } from 'jose';
-import { base64url } from './util.js';
+import { base64url } from '../../util.js';
 
-/** Signed through WebCrypto (non-extractable keys possible). */
+/** Signed by jose through WebCrypto (non-extractable keys possible): the `standard` jws-sign rows. */
 export const WEBCRYPTO_ALGS = Object.freeze(['ES256', 'ES384', 'ES512', 'PS256', 'PS384', 'PS512', 'RS256', 'RS384', 'RS512', 'EdDSA']);
 const ML_DSA = {
   'ML-DSA-44': { name: 'ml_dsa44', pub: 1312 },

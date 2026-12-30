@@ -177,7 +177,9 @@ Pick one row:
 |---|---|---|---|---|
 | **Memory** (default) | `MemoryTokenStore` | `MemoryKeyStore` | nothing; a reload signs the person in again (often silently) | Smallest exposure; most sign-in round trips. |
 | **Per tab** | `WebStorageTokenStore` (sessionStorage) | `WebStorageKeyStore` (sessionStorage) | reloads and the trip to the provider; cleared when the tab closes | Each tab has its own sign-in. The key is **extractable**, because Web Storage holds only strings. |
-| **Whole browser** | `IndexedDBTokenStore` | `IndexedDBKeyStore` | closing the browser | Every tab shares the accounts. The key stays **non-extractable**. Tokens last until sign-out. |
+| **Whole browser** | `IndexedDBTokenStore` | `IndexedDBKeyStore` | closing the browser | Every tab shares the accounts. The key stays **non-extractable**. Tokens last until sign-out, an idle day or 30 days. |
+
+Every one of these token stores encrypts what it holds. The memory store uses a key in memory. The other two use a non-extractable key kept in IndexedDB, or a key in memory where IndexedDB does not work. See [Token cache security](https://rcbj.github.io/oidc-caep-client/token-cache.html).
 
 ```js
 import { IndexedDBKeyStore, OIDCClient, WebStorageKeyStore } from 'oidc-caep-client';

@@ -1,7 +1,13 @@
 const UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const SECRET_MEMBERS = ['access_token', 'refresh_token', 'id_token'];
+const REDACTED = '[redacted]';
 
 /**
- * Immutable-ish holder for a token endpoint response. Serializable via toJSON()/TokenSet.from().
+ * Immutable-ish holder for a token endpoint response. Kept in a store via `toStorable()`/`TokenSet.from()`.
+ *
+ * `toString()` and `util.inspect()` (so `console.log` in Node.js, and template strings) never show a
+ * token: they print `"[redacted]"` where each token was. `toJSON()` is unchanged and holds the tokens,
+ * because it is how applications persist a token set; never log `JSON.stringify(tokenSet)`.
  */
 export class TokenSet {
   // The members a token response can have. Declared so TypeScript knows them; the constructor fills in
@@ -68,13 +74,44 @@ export class TokenSet {
     return this.expires_at - this.effectiveSkew(skewSec) <= Math.floor(Date.now() / 1000);
   }
 
-  /** @returns {Record<string, any>} */
-  toJSON() {
+  /**
+   * Everything this token set holds, tokens included, for a store to keep (the same as `toJSON()`).
+   * Never log it.
+   * @returns {Record<string, any>}
+   */
+  toStorable() {
     return { ...this };
   }
 
   /**
-   * @param {TokenSet|Record<string, any>} value  A TokenSet, or one as stored (`toJSON()`).
+   * Every member, tokens included, as before: applications keep token sets with `JSON.stringify` and
+   * read them back with `TokenSet.from()`. Never log the result; `String()` and `util.inspect()` are the
+   * redacted views.
+   * @returns {Record<string, any>}
+   */
+  toJSON() {
+    return { ...this };
+  }
+
+  /** What a log shows of this token set: every member but the claims, each token as "[redacted]". */
+  #redacted() {
+    const { claims: _claims, ...rest } = this;
+    for (const m of SECRET_MEMBERS) if (rest[m] !== undefined) rest[m] = REDACTED;
+    return rest;
+  }
+
+  /** @returns {string} */
+  toString() {
+    return `[TokenSet ${this.token_type ?? ''}${this.expires_at !== undefined ? ` expires_at=${this.expires_at}` : ''}]`;
+  }
+
+  /** What `util.inspect()` (and so `console.log` in Node.js) shows. */
+  [Symbol.for('nodejs.util.inspect.custom')]() {
+    return `TokenSet ${JSON.stringify(this.#redacted())}`;
+  }
+
+  /**
+   * @param {TokenSet|Record<string, any>} value  A TokenSet, or one as stored (`toStorable()`).
    * @returns {TokenSet}
    */
   static from(value) {
