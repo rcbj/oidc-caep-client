@@ -13,7 +13,9 @@ const JWT_BEARER_GRANT = 'urn:ietf:params:oauth:grant-type:jwt-bearer';
 const SECRET_AUTH_METHODS = new Set(['client_secret_basic', 'client_secret_post', 'client_secret_jwt']);
 
 /**
- * A non-empty list of profile identifiers, trimmed, with duplicates removed.
+ * A non-empty list of profile identifiers, trimmed, with duplicates removed. `name` is the setting
+ * named in the error. Internal: the client and the two builders call it; it is not exported from the
+ * package.
  * @param {unknown} value
  * @param {string} [name]
  * @returns {string[]}
@@ -29,6 +31,16 @@ export function normalizeGrantProfiles(value, name = 'authorizationGrantProfiles
     if (!list.includes(profile)) list.push(profile);
   }
   return list;
+}
+
+/**
+ * Whether two normalized profile lists are the same list, in the same order.
+ * @param {readonly string[]} left
+ * @param {readonly string[]} right
+ * @returns {boolean}
+ */
+export function sameGrantProfiles(left, right) {
+  return left.length === right.length && left.every((value, index) => value === right[index]);
 }
 
 /**
@@ -48,7 +60,7 @@ export function readAuthorizationGrantProfiles(source) {
   if (!camelSet && !wireSet) return undefined;
   const left = camelSet ? normalizeGrantProfiles(camel, 'authorizationGrantProfilesSupported') : undefined;
   const right = wireSet ? normalizeGrantProfiles(wire, 'authorization_grant_profiles_supported') : undefined;
-  if (left && right && (left.length !== right.length || left.some((value, index) => value !== right[index]))) {
+  if (left && right && !sameGrantProfiles(left, right)) {
     throw new ValidationError('authorizationGrantProfilesSupported and authorization_grant_profiles_supported disagree');
   }
   return left ?? right;
@@ -127,22 +139,69 @@ export function dynamicRegistrationMetadata(fields = {}, options = {}) {
 }
 
 /**
- * A Client ID Metadata Document: the same metadata, published at the client's `client_id` URL.
- * A shared secret cannot be established this way, so `client_secret` and a secret
- * `token_endpoint_auth_method` are refused. The profiles list follows the same rule as
- * {@link dynamicRegistrationMetadata}.
+ * Why `value` cannot be a Client ID Metadata Document URL, or `undefined` when it can. The document's
+ * `client_id` is the URL it is published at (draft-ietf-oauth-client-id-metadata-document-03 §3, §4):
+ * an `https` URL with no fragment, no username or password, and no `.` or `..` path segment.
+ * @param {unknown} value
+ * @returns {string | undefined}
+ */
+export function clientIdUrlProblem(value) {
+  if (typeof value !== 'string' || value === '') return 'is missing';
+  let url;
+  try {
+    url = new URL(value);
+  } catch {
+    return 'is not a URL';
+  }
+  if (url.protocol !== 'https:') return 'is not an https URL';
+  if (value.includes('#')) return 'has a fragment';
+  if (url.username !== '' || url.password !== '') return 'has a username or password';
+  const path = value.slice(url.protocol.length + 2).replace(/^[^/?]*/, '').replace(/\?.*$/, '');
+  if (path.split('/').some((segment) => segment === '.' || segment === '..')) return 'has a dot path segment';
+  return undefined;
+}
+
+/**
+ * @param {unknown} method
+ * @param {string} member
+ */
+function refuseSecretMethod(method, member) {
+  if (typeof method !== 'string' || method === '') {
+    throw new ValidationError(`${member} in a Client ID Metadata Document must be an authentication method name`);
+  }
+  if (SECRET_AUTH_METHODS.has(method)) {
+    throw new ValidationError(`a Client ID Metadata Document must not use ${member} ${method}`);
+  }
+}
+
+/**
+ * A Client ID Metadata Document: the same metadata, published at the client's `client_id` URL
+ * (draft-ietf-oauth-client-id-metadata-document-03). `client_id` is required and must be that https URL
+ * (§3, §4). `token_endpoint_auth_method` is required too, because an absent method means `none` (§4.1,
+ * §5). A shared secret cannot be established this way, so `client_secret`, `client_secret_expires_at`
+ * and a secret method, in `token_endpoint_auth_method` or in `token_endpoint_auth_methods_supported`,
+ * are refused. The profiles list follows the same rule as {@link dynamicRegistrationMetadata}.
  * @param {Record<string, any>} [fields]
  * @param {{ authorizationGrantProfilesSupported?: readonly string[] }} [options]
  * @returns {Record<string, any>}
  */
 export function clientIdMetadataDocument(fields = {}, options = {}) {
   const doc = applyProfiles(metadataObject(fields), options.authorizationGrantProfilesSupported);
+  const problem = clientIdUrlProblem(doc.client_id);
+  if (problem) throw new ValidationError(`a Client ID Metadata Document's client_id ${problem}`);
   if (Object.hasOwn(doc, 'client_secret') || Object.hasOwn(doc, 'client_secret_expires_at')) {
     throw new ValidationError('a Client ID Metadata Document must not include a client secret');
   }
-  const method = doc.token_endpoint_auth_method;
-  if (typeof method === 'string' && SECRET_AUTH_METHODS.has(method)) {
-    throw new ValidationError(`a Client ID Metadata Document must not use token_endpoint_auth_method ${method}`);
+  if (!Object.hasOwn(doc, 'token_endpoint_auth_method')) {
+    throw new ValidationError('a Client ID Metadata Document must name token_endpoint_auth_method, because an absent method means none');
+  }
+  refuseSecretMethod(doc.token_endpoint_auth_method, 'token_endpoint_auth_method');
+  if (Object.hasOwn(doc, 'token_endpoint_auth_methods_supported')) {
+    const methods = doc.token_endpoint_auth_methods_supported;
+    if (!Array.isArray(methods) || methods.length === 0) {
+      throw new ValidationError('token_endpoint_auth_methods_supported in a Client ID Metadata Document must be a non-empty list');
+    }
+    for (const method of methods) refuseSecretMethod(method, 'token_endpoint_auth_methods_supported');
   }
   return doc;
 }

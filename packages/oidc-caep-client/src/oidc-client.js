@@ -7,7 +7,10 @@ import { DPOP_ALGS, DPoPKey, DPoPNonceCache, MemoryKeyStore, wantsDpopNonce } fr
 import { OAuthError, OIDCClientError, ValidationError } from './errors.js';
 import { httpRequest, readJson } from './http.js';
 import { codeChallengeS256, generateCodeVerifier, randomToken } from './pkce.js';
-import { clientIdMetadataDocument as buildClientIdMetadataDocument, dynamicRegistrationMetadata, readAuthorizationGrantProfiles } from './client-metadata.js';
+import {
+  clientIdMetadataDocument as buildClientIdMetadataDocument, clientIdUrlProblem, dynamicRegistrationMetadata, readAuthorizationGrantProfiles,
+  sameGrantProfiles,
+} from './client-metadata.js';
 import { registerClient } from './registration.js';
 import { TransactionStore } from './stores.js';
 import { TokenSet } from './token-set.js';
@@ -80,9 +83,12 @@ const ENDPOINTS = ['issuer', 'authorization_endpoint', 'token_endpoint', 'jwks_u
  * @property {number} [discoveryCacheTtlMs]     How long discovered metadata is cached (default 1h).
  * @property {typeof fetch} [fetch]             Custom fetch implementation.
  * @property {string[]} [authorizationGrantProfilesSupported] Authorization grant profiles this client implements
- *           (draft-ietf-oauth-identity-assertion-authz-grant). Also accepted as `authorization_grant_profiles_supported`.
- *           Omitted, registration metadata and a Client ID Metadata Document leave that member out. This library
- *           does not add `urn:ietf:params:oauth:grant-profile:id-jag`.
+ *           (draft-ietf-oauth-identity-assertion-authz-grant). Omitted, registration metadata and a Client ID
+ *           Metadata Document leave that member out. This library does not add
+ *           `urn:ietf:params:oauth:grant-profile:id-jag`.
+ * @property {string[]} [authorization_grant_profiles_supported] The registration name for
+ *           `authorizationGrantProfilesSupported`. The two must agree when both are set; the client stores the
+ *           list under `authorizationGrantProfilesSupported`.
  */
 
 /**
@@ -174,6 +180,12 @@ export class OIDCClient extends Emitter {
   static async register(providerMetadata, clientMetadata, { initialAccessToken, ...config } = {}) {
     validateOpenIdProviderMetadata(providerMetadata);
     const configuredProfiles = readAuthorizationGrantProfiles(config);
+    // The list is given twice when both the metadata and the config set it. They must agree, or the client
+    // would be registered with one list and later publish the other in its Client ID Metadata Document.
+    const metadataProfiles = readAuthorizationGrantProfiles(clientMetadata && typeof clientMetadata === 'object' ? clientMetadata : {});
+    if (configuredProfiles && metadataProfiles && !sameGrantProfiles(configuredProfiles, metadataProfiles)) {
+      throw new ValidationError('The authorization grant profiles in the registration metadata and the config disagree');
+    }
     const request = dynamicRegistrationMetadata(
       { ...clientMetadata, token_endpoint_auth_method: 'none' },
       { authorizationGrantProfilesSupported: configuredProfiles },
@@ -195,7 +207,8 @@ export class OIDCClient extends Emitter {
       ...config,
       clientId: registration.client_id,
       idTokenSignedResponseAlg: registration.id_token_signed_response_alg ?? request.id_token_signed_response_alg ?? 'RS256',
-      ...(configuredProfiles === undefined && request.authorization_grant_profiles_supported
+      // What was registered, which is the config's list when both named it (they agree, above).
+      ...(request.authorization_grant_profiles_supported
         ? { authorizationGrantProfilesSupported: request.authorization_grant_profiles_supported }
         : {}),
     });
@@ -203,22 +216,32 @@ export class OIDCClient extends Emitter {
   }
 
   /**
-   * A Client ID Metadata Document for this public client. `token_endpoint_auth_method` is `none`.
-   * `client_id` is included only when it is an `https` URL. `authorization_grant_profiles_supported`
-   * is included only when this configuration or `fields` sets the list.
+   * A Client ID Metadata Document for this public client (draft-ietf-oauth-client-id-metadata-document-03).
+   * `token_endpoint_auth_method` is always `none`: `fields` may repeat it but not change it. The configured
+   * `clientId` must be the https URL the document is published at (§3, §4), and `fields` may repeat
+   * `client_id` but not change it. `authorization_grant_profiles_supported` is included only when this
+   * configuration or `fields` sets the list.
    * @param {Record<string, any>} [fields]
    * @returns {Record<string, any>}
    */
   clientIdMetadataDocument(fields = {}) {
     const clientId = this.#config.clientId;
+    const problem = clientIdUrlProblem(clientId);
+    if (problem) throw new ValidationError(`a Client ID Metadata Document's client_id ${problem}: clientId must be the document's URL`);
+    if (fields && Object.hasOwn(fields, 'client_id') && fields.client_id !== clientId) {
+      throw new ValidationError('client_id in a Client ID Metadata Document must be the configured clientId');
+    }
+    if (fields && Object.hasOwn(fields, 'token_endpoint_auth_method') && fields.token_endpoint_auth_method !== 'none') {
+      throw new ValidationError('token_endpoint_auth_method in this Client ID Metadata Document must be none: this is a public client');
+    }
     const scope = this.#config.scope;
     return buildClientIdMetadataDocument({
-      ...(typeof clientId === 'string' && clientId.startsWith('https://') ? { client_id: clientId } : {}),
+      client_id: clientId,
       ...(this.#config.redirectUri ? { redirect_uris: [this.#config.redirectUri] } : {}),
       ...(this.#config.postLogoutRedirectUri ? { post_logout_redirect_uris: [this.#config.postLogoutRedirectUri] } : {}),
       ...(scope ? { scope } : {}),
-      token_endpoint_auth_method: 'none',
       ...fields,
+      token_endpoint_auth_method: 'none',
     }, {
       authorizationGrantProfilesSupported: this.#config.authorizationGrantProfilesSupported,
     });
